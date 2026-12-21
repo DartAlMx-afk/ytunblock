@@ -5,6 +5,7 @@ import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import ru.ytunblock.app.net.Doh
 import ru.ytunblock.app.net.Socks5
@@ -119,6 +120,8 @@ class WebStrategyProbe(private val context: Context) {
     suspend fun probe(
         onProgress: (index: Int, total: Int, title: String) -> Unit,
     ): WebStrategy? {
+        val ctx = currentCoroutineContext()
+        ctx.ensureActive()
         val startedAt = SystemClock.elapsedRealtime()
         val deadline = startedAt + DEADLINE_MS
 
@@ -136,8 +139,9 @@ class WebStrategyProbe(private val context: Context) {
         )
 
         // Адреса не зависят от стратегии — резолвим один раз (DoH кэширует).
-        currentCoroutineContext().ensureActive()
+        ctx.ensureActive()
         val lookup = Doh.resolve(HOST, fresh = true)
+        ctx.ensureActive()
         val addresses: List<InetAddress> = lookup.addresses
         if (addresses.isEmpty()) {
             TunnelLog.add(
@@ -148,7 +152,7 @@ class WebStrategyProbe(private val context: Context) {
         }
 
         for ((index, strategy) in candidates.withIndex()) {
-            currentCoroutineContext().ensureActive()
+            ctx.ensureActive()
 
             val number = index + 1
             val total = candidates.size
@@ -161,6 +165,7 @@ class WebStrategyProbe(private val context: Context) {
             TunnelLog.add("probe", "проба $number/$total: ${strategy.title}")
 
             val port = freePort()
+            ctx.ensureActive()
             if (port == null) {
                 TunnelLog.add("probe", "проба $number/$total: не удалось занять локальный порт")
                 continue
@@ -179,9 +184,11 @@ class WebStrategyProbe(private val context: Context) {
             var socket: Socket? = null
             try {
                 process = ProcessBuilder(command).redirectErrorStream(true).start()
+                ctx.ensureActive()
                 drain(process)
 
                 val openMs = waitForPort(process, port, PORT_WAIT_MS)
+                ctx.ensureActive()
                 if (openMs < 0) {
                     TunnelLog.add(
                         "probe",
@@ -202,6 +209,7 @@ class WebStrategyProbe(private val context: Context) {
                     )
                     continue
                 }
+                ctx.ensureActive()
 
                 val tlsMs = try {
                     tlsHandshake(socket, HOST, TLS_TIMEOUT_MS)
@@ -215,6 +223,9 @@ class WebStrategyProbe(private val context: Context) {
                     )
                     continue
                 }
+                // TLS блокирующий: отмена могла прийти, пока шёл handshake.
+                // Отменённый подбор не имеет права менять стратегию и писать итог.
+                ctx.ensureActive()
 
                 TunnelLog.add(
                     "probe",
@@ -241,6 +252,7 @@ class WebStrategyProbe(private val context: Context) {
             }
         }
 
+        ctx.ensureActive()
         TunnelLog.add(
             "probe",
             "подбор завершён без результата за ${SystemClock.elapsedRealtime() - startedAt} мс",
@@ -259,10 +271,12 @@ class WebStrategyProbe(private val context: Context) {
     }.getOrNull()
 
     /** @return время до открытия порта в мс или -1, если порт не открылся. */
-    private fun waitForPort(process: Process, port: Int, timeoutMs: Long): Long {
+    private suspend fun waitForPort(process: Process, port: Int, timeoutMs: Long): Long {
+        val ctx = currentCoroutineContext()
         val started = SystemClock.elapsedRealtime()
         val deadline = started + timeoutMs
         while (SystemClock.elapsedRealtime() < deadline) {
+            ctx.ensureActive()
             if (!process.isAlive) {
                 val exit = runCatching { process.exitValue() }.getOrNull()
                 Log.d(TAG, "probe ciadpi завершился до открытия порта (exit=$exit)")
@@ -272,7 +286,7 @@ class WebStrategyProbe(private val context: Context) {
                 Socket().use { it.connect(InetSocketAddress("127.0.0.1", port), 300) }
                 return SystemClock.elapsedRealtime() - started
             } catch (_: Exception) {
-                Thread.sleep(150)
+                delay(150)
             }
         }
         return -1

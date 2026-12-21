@@ -33,6 +33,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -62,6 +63,7 @@ import androidx.media3.session.MediaController
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import ru.ytunblock.app.player.NowPlaying
 import ru.ytunblock.app.player.PlayState
 import ru.ytunblock.app.player.PlaybackController
@@ -95,28 +97,49 @@ fun WebLibraryPlayer(
     var duration by remember { mutableLongStateOf(0L) }
     var dragging by remember { mutableStateOf(false) }
     var dragValue by remember { mutableFloatStateOf(0f) }
-    val fallbackDuration by rememberUpdatedState(fallbackDurationMs)
 
-    LaunchedEffect(controller, now.videoId) {
+    // Сброс позиции при смене ролика.
+    LaunchedEffect(now.videoId) {
         position = 0L
         duration = 0L
-        while (true) {
-            val player = controller
-            if (player != null) {
+    }
+
+    // Состояние плеера — по событиям Player.Listener, без постоянного опроса.
+    DisposableEffect(controller, now.videoId) {
+        val player = controller
+        if (player == null) {
+            onDispose { }
+        } else {
+            val sync = {
                 isPlaying = player.isPlaying
                 isBuffering = player.playbackState == Player.STATE_BUFFERING
                 val volume = player.volume
                 isMuted = volume <= 0.001f
                 if (volume > 0.001f) savedVolume = volume
                 val actualDuration = player.duration
-                if (actualDuration > 0) {
-                    duration = actualDuration
-                } else if (duration <= 0 && fallbackDuration > 0) {
-                    duration = fallbackDuration
-                }
+                if (actualDuration > 0) duration = actualDuration
                 if (!dragging) position = player.currentPosition.coerceAtLeast(0L)
             }
-            delay(300)
+            val listener = object : Player.Listener {
+                override fun onEvents(player: Player, events: Player.Events) {
+                    sync()
+                }
+            }
+            player.addListener(listener)
+            sync()
+            onDispose { player.removeListener(listener) }
+        }
+    }
+
+    // Позицию обновляем только пока идёт воспроизведение (2 раза в секунду).
+    LaunchedEffect(controller, now.videoId, isPlaying) {
+        val player = controller ?: return@LaunchedEffect
+        if (!isPlaying) return@LaunchedEffect
+        while (isActive) {
+            if (!dragging) position = player.currentPosition.coerceAtLeast(0L)
+            val actualDuration = player.duration
+            if (actualDuration > 0) duration = actualDuration
+            delay(500)
         }
     }
 
@@ -135,7 +158,8 @@ fun WebLibraryPlayer(
     }
 
     val ready = playState is PlayState.Ready
-    val total = duration.coerceAtLeast(1L)
+    val effectiveDuration = duration.takeIf { it > 0 } ?: fallbackDurationMs
+    val total = effectiveDuration.coerceAtLeast(1L)
     val displayedMs = (if (dragging) dragValue else position.toFloat())
         .coerceIn(0f, total.toFloat())
         .toLong()
@@ -224,7 +248,7 @@ fun WebLibraryPlayer(
             }
 
             // Заголовок и мета: автор · длительность + чип «Скачано».
-            val durationForMeta = duration.takeIf { it > 0 } ?: fallbackDurationMs
+            val durationForMeta = effectiveDuration
             val metaText = buildList {
                 author?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
                 if (durationForMeta > 0) add(formatPlayerTime(durationForMeta))
@@ -318,7 +342,7 @@ fun WebLibraryPlayer(
                             Column(Modifier.weight(1f)) {
                                 SeekBar(
                                     progress = fraction,
-                                    enabled = duration > 0,
+                                    enabled = effectiveDuration > 0,
                                     onSeekStart = { value ->
                                         dragging = true
                                         dragValue = value * total
@@ -328,7 +352,7 @@ fun WebLibraryPlayer(
                                     },
                                     onSeekEnd = { value ->
                                         val target = (value * total).toLong()
-                                            .coerceIn(0L, duration.coerceAtLeast(0L))
+                                            .coerceIn(0L, effectiveDuration.coerceAtLeast(0L))
                                         playback.seekTo(target)
                                         position = target
                                         dragging = false
@@ -347,7 +371,7 @@ fun WebLibraryPlayer(
                                         fontWeight = FontWeight.Medium,
                                     )
                                     Text(
-                                        text = formatPlayerTime(duration),
+                                        text = formatPlayerTime(effectiveDuration),
                                         color = YtUi.Dim,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Medium,

@@ -73,7 +73,9 @@
   var BG_TIMEOUT = 20000;
   var BG_TIMEOUT_RESOLVING = 30000;
   var DOWNLOAD_POLL_MS = 1500;
-  var DOWNLOAD_STALE_MS = 600000;
+  var DOWNLOAD_POLL_MAX_MS = 15000;
+  var DOWNLOAD_STALE_MS = 300000;
+  var CARD_NEAR_VIEWPORT_PX = 120;
 
   var state = {
     started: false,
@@ -108,7 +110,9 @@
     warmedOrder: [],
     lastFocus: null,
     thumbList: [],
+    thumbById: {},
     thumbSeq: 0,
+    layoutEpoch: 0,
     cardFlags: {},
     cardQueried: {},
     cardDownloadActive: {},
@@ -2449,12 +2453,28 @@
     return wrap;
   }
 
+  function thumbVisualKey(id, flags) {
+    var progress = flags.dlProgress;
+    return id + '|' +
+      (flags.deferred === true ? '1' : '0') + '|' +
+      (flags.downloaded === true ? '1' : '0') + '|' +
+      (flags.dlActive === true ? '1' : '0') + '|' +
+      (flags.dlError ? String(flags.dlError) : '') + '|' +
+      (progress === null || progress === undefined ? '' : String(Math.round(progress)));
+  }
+
   function applyThumbVisual(wrap) {
     if (!wrap || !wrap.__ytuData) {
       return;
     }
     var id = wrap.__ytuData.videoId;
     var flags = state.cardFlags[id] || {};
+    // Повторная отрисовка тех же флагов (частый scan) не трогает DOM.
+    var visualKey = thumbVisualKey(id, flags);
+    if (wrap.__ytuVisualKey === visualKey) {
+      return;
+    }
+    wrap.__ytuVisualKey = visualKey;
     var defer = wrap.__ytuDefer;
     var dl = wrap.__ytuDownload;
     if (defer) {
@@ -2514,6 +2534,19 @@
   }
 
   function updateThumbVisualsFor(videoId) {
+    if (!videoId) {
+      return;
+    }
+    var indexed = state.thumbById && state.thumbById[videoId];
+    if (indexed && indexed.length) {
+      for (var j = 0; j < indexed.length; j++) {
+        var indexedWrap = indexed[j];
+        if (indexedWrap && indexedWrap.__ytuData && indexedWrap.__ytuData.videoId === videoId) {
+          applyThumbVisual(indexedWrap);
+        }
+      }
+      return;
+    }
     var list = state.thumbList || [];
     for (var i = 0; i < list.length; i++) {
       var wrap = list[i];
@@ -2638,8 +2671,9 @@
     showToast('Скачивание начато');
   }
 
-  // Throttled isDownloaded check for downloads started from thumbnail cards
-  // (same local-wait model as the sheet: 1.5 s interval, up to 10 minutes).
+  // Throttled isDownloaded check for downloads started from thumbnail cards:
+  // starts at 1.5 s and backs off up to 15 s, stops when there are no active
+  // entries or after DOWNLOAD_STALE_MS. Does nothing when idle.
   function pollCardDownloads() {
     var active = state.cardDownloadActive;
     if (!active) {
@@ -2660,13 +2694,22 @@
       }
       if (entry.startedAt && now - entry.startedAt > DOWNLOAD_STALE_MS) {
         delete active[id];
+        var stale = state.cardFlags[id];
+        if (stale && stale.dlActive === true && stale.downloaded !== true) {
+          stale.dlActive = false;
+          stale.dlProgress = null;
+          updateThumbVisualsFor(id);
+          syncCurrentFromCard(id);
+        }
         continue;
       }
+      var interval = entry.interval || DOWNLOAD_POLL_MS;
       var lastCheck = entry.lastCheck || entry.startedAt || 0;
-      if (lastCheck && now - lastCheck < DOWNLOAD_POLL_MS) {
+      if (lastCheck && now - lastCheck < interval) {
         continue;
       }
       entry.lastCheck = now;
+      entry.interval = Math.min(Math.round(interval * 1.5), DOWNLOAD_POLL_MAX_MS);
       var done = queryFlag('isDownloaded', id);
       if (done === true) {
         delete active[id];
@@ -2723,13 +2766,14 @@
     wrap.__ytuObserved = false;
   }
 
-  function queryCardFlags(wrap) {
+  function queryCardFlags(wrap, force) {
     var data = wrap && wrap.__ytuData;
     if (!data || !validId(data.videoId)) {
       return;
     }
     var id = data.videoId;
-    if (state.cardQueried[id]) {
+    // Флаги кэшируются по videoId: мост не дёргается на каждом тике/скане.
+    if (state.cardQueried[id] && !force) {
       applyThumbVisual(wrap);
       return;
     }
@@ -2737,11 +2781,24 @@
     var flags = state.cardFlags[id] || (state.cardFlags[id] = {});
     var deferred = queryFlag('isDeferred', id);
     var downloaded = queryFlag('isDownloaded', id);
-    if (deferred !== null && flags.deferred === undefined) {
+    if (deferred !== null) {
       flags.deferred = deferred;
     }
-    if (downloaded !== null && flags.downloaded === undefined) {
-      flags.downloaded = downloaded;
+    if (downloaded !== null) {
+      if (downloaded === true) {
+        flags.downloaded = true;
+        flags.dlActive = false;
+        flags.dlProgress = 100;
+        flags.dlError = '';
+        delete state.cardDownloadActive[id];
+      } else {
+        // Удалённая/несостоявшаяся загрузка сбрасывает подсветку «Скачано»;
+        // идущую загрузку (есть в cardDownloadActive) не трогаем.
+        flags.downloaded = false;
+        if (flags.dlActive === true && !state.cardDownloadActive[id]) {
+          flags.dlActive = false;
+        }
+      }
     }
     updateThumbVisualsFor(id);
     if (state.ctx && state.ctx.videoId === id) {
@@ -2752,6 +2809,43 @@
         state.downloadedCurrent = downloaded;
       }
       applyCapsuleFlags();
+    }
+  }
+
+  function isNearViewport(node) {
+    try {
+      if (!node || typeof node.getBoundingClientRect !== 'function') {
+        return false;
+      }
+      var rect = node.getBoundingClientRect();
+      if (!rect || rect.width <= 0 || rect.height <= 0) {
+        return false;
+      }
+      var height = Number(window.innerHeight) || 0;
+      if (height <= 0) {
+        return true;
+      }
+      return rect.bottom >= -CARD_NEAR_VIEWPORT_PX &&
+        rect.top <= height + CARD_NEAR_VIEWPORT_PX;
+    } catch (ignored) {
+      return false;
+    }
+  }
+
+  // Перепроверка флагов при возврате на страницу (после удаления загрузки
+  // в библиотеке и т.п.): сбрасываем кэш и опрашиваем только видимые карточки.
+  function revalidateCardFlags() {
+    state.cardQueried = {};
+    var list = state.thumbList || [];
+    for (var i = 0; i < list.length; i++) {
+      var wrap = list[i];
+      if (!wrap || !wrap.__ytuData || !validId(wrap.__ytuData.videoId)) {
+        continue;
+      }
+      if (!isNearViewport(wrap)) {
+        continue;
+      }
+      queryCardFlags(wrap, true);
     }
   }
 
@@ -2836,6 +2930,7 @@
       dropThumbWrap(list[i]);
     }
     state.thumbList = [];
+    state.thumbById = {};
     if (state.cardIO && typeof state.cardIO.disconnect === 'function') {
       try {
         state.cardIO.disconnect();
@@ -2866,6 +2961,13 @@
     } catch (ignoredCards) {
       cards = [];
     }
+    // O(n): помечаем карточки токеном скана, затем для каждой проверяем
+    // предков вверх по DOM вместо попарного contains() (было O(n^2)).
+    for (var m = 0; m < cards.length; m++) {
+      if (cards[m] && cards[m].nodeType === 1) {
+        cards[m].__ytuCardScan = token;
+      }
+    }
     for (var i = 0; i < cards.length; i++) {
       var card = cards[i];
       if (!card || card.nodeType !== 1 || isOursElement(card)) {
@@ -2875,11 +2977,13 @@
         continue;
       }
       var nested = false;
-      for (var n = 0; n < cards.length; n++) {
-        if (n !== i && cards[n] && cards[n].contains && cards[n].contains(card)) {
+      var ancestor = card.parentNode;
+      while (ancestor && ancestor.nodeType === 1) {
+        if (ancestor.__ytuCardScan === token) {
           nested = true;
           break;
         }
+        ancestor = ancestor.parentNode;
       }
       if (nested) {
         continue;
@@ -2903,15 +3007,20 @@
         continue;
       }
       var host = info.host;
-      var compact = card.tagName === 'YTM-COMPACT-VIDEO-RENDERER';
-      if (!compact) {
+      var wrap = host.__ytuThumbActions;
+      var compact;
+      if (card.tagName === 'YTM-COMPACT-VIDEO-RENDERER') {
+        compact = true;
+      } else if (wrap && typeof wrap.__ytuCompact === 'boolean' &&
+          wrap.__ytuCompactEpoch === state.layoutEpoch) {
+        compact = wrap.__ytuCompact;
+      } else {
+        // Layout-read (getBoundingClientRect) только для новой карточки или
+        // после смены раскладки, а не на каждом скане.
         var box = rectBox(host);
-        if (box && box.width > 0 && box.width < 240) {
-          compact = true;
-        }
+        compact = !!(box && box.width > 0 && box.width < 240);
       }
       var size = compact ? 'compact' : 'normal';
-      var wrap = host.__ytuThumbActions;
       if (!wrap || wrap.parentNode !== host) {
         if (wrap) {
           dropThumbWrap(wrap);
@@ -2922,6 +3031,8 @@
         host.__ytuThumbActions = wrap;
         state.thumbList.push(wrap);
       }
+      wrap.__ytuCompact = compact;
+      wrap.__ytuCompactEpoch = state.layoutEpoch;
       wrap.__ytuSeen = token;
       var data = wrap.__ytuData;
       var changed = data.videoId !== videoId;
@@ -2959,6 +3070,21 @@
         list.splice(k, 1);
       }
     }
+    // Индекс videoId -> контейнеры: точечное обновление визуала без обхода
+    // всего списка карточек при каждом изменении флага.
+    var index = {};
+    for (var t = 0; t < list.length; t++) {
+      var indexedWrap = list[t];
+      var indexedId = indexedWrap && indexedWrap.__ytuData && indexedWrap.__ytuData.videoId;
+      if (!indexedId) {
+        continue;
+      }
+      if (!index[indexedId]) {
+        index[indexedId] = [];
+      }
+      index[indexedId].push(indexedWrap);
+    }
+    state.thumbById = index;
   }
 
   // -- Player controls: «Фон» button --------------------------------------
@@ -3510,6 +3636,7 @@
   }
 
   function applyLayout() {
+    state.layoutEpoch = (state.layoutEpoch || 0) + 1;
     state.compact = isCompact();
     state.wide = isWide();
     applyWideControls(state.wide);
@@ -4721,9 +4848,11 @@
 
   function onVisibility() {
     if (document.hidden) {
+      stopTicker();
       safe(maybeAutoBackground);
       return;
     }
+    startTicker();
     // Back in foreground: a later hide may auto-start «Фон» again.
     state.hiddenBgSent = false;
     if (state.bgPending) {
@@ -4735,10 +4864,13 @@
     if (state.ctx && state.ctx.videoId) {
       refreshCurrentFlags(state.ctx.videoId);
     }
+    // Флаги карточек могли устареть (удаление/ошибка загрузки в библиотеке).
+    safe(revalidateCardFlags);
     refreshPlayerState();
   }
 
   function onPageHide() {
+    stopTicker();
     safe(maybeAutoBackground);
   }
 
@@ -4863,7 +4995,25 @@
     });
   }
 
+  function startTicker() {
+    if (state.interval || !state.started) {
+      return;
+    }
+    state.interval = window.setInterval(function () {
+      safe(tick);
+    }, 700);
+  }
+
+  function stopTicker() {
+    if (state.interval) {
+      window.clearInterval(state.interval);
+      state.interval = 0;
+    }
+  }
+
   function tick() {
+    // В фоне/при выключенном экране интервал останавливается в
+    // onVisibility/onPageHide и снова запускается при возврате на страницу.
     if (!state.started) {
       return;
     }
@@ -4902,6 +5052,11 @@
     window.addEventListener('popstate', onNavSignal, false);
     window.addEventListener('hashchange', onNavSignal, false);
     window.addEventListener('pagehide', onPageHide, false);
+    window.addEventListener('pageshow', function () {
+      if (!document.hidden) {
+        startTicker();
+      }
+    }, false);
   }
 
   function start() {
@@ -4921,9 +5076,7 @@
     safe(refreshPlayerState);
     safe(ensureEmbedded);
 
-    state.interval = window.setInterval(function () {
-      safe(tick);
-    }, 700);
+    startTicker();
   }
 
   function boot() {

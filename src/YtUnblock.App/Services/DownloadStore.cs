@@ -57,6 +57,7 @@ public sealed class DownloadStore
                     continue;
                 }
 
+                item.Id = item.Id ?? "";
                 item.VideoId = item.VideoId ?? "";
                 item.Title = item.Title ?? "";
                 item.Channel = item.Channel ?? "";
@@ -65,6 +66,19 @@ public sealed class DownloadStore
                 item.Speed = "";
                 item.Eta = "";
                 item.Phase = "";
+
+                // downloads.json is untrusted: validate the key fields and rebuild
+                // the media path from the trusted downloads folder. Never use a
+                // stored FilePath for reading or deleting files.
+                if (!IsSafeVideoId(item.VideoId)
+                    || item.Quality is not (360 or 720 or 1080)
+                    || !string.Equals(item.Id, $"{item.VideoId}_{item.Quality}", StringComparison.Ordinal))
+                {
+                    _log.Warn($"Download index entry skipped (invalid id/videoId/quality): '{item.Id}'");
+                    continue;
+                }
+
+                item.FilePath = Path.Combine(Folder, item.VideoId, $"{item.Quality}.mp4");
 
                 // The app did not survive the previous session; the .part file is
                 // still on disk, so the entry becomes resumable instead of "ready".
@@ -127,6 +141,10 @@ public sealed class DownloadStore
             _log.Error("Failed to save downloads.json", ex);
         }
     }
+
+    private static bool IsSafeVideoId(string value) =>
+        value.Length is >= 6 and <= 32
+        && value.All(c => char.IsLetterOrDigit(c) || c is '-' or '_');
 
     private void TryMoveBrokenFile()
     {

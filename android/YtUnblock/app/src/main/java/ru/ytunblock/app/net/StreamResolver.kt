@@ -386,7 +386,6 @@ class StreamResolver(
             addOption("-f", formatSelector(quality))
             addOption("--no-playlist")
             addOption("--no-warnings")
-            addOption("--no-check-certificates")
             addOption("--socket-timeout", "10")
             addOption("--retries", "1")
             addOption("--no-mtime")

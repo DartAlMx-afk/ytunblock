@@ -24,11 +24,12 @@
     do not depend on a copy of the script that the old version installed.
   -->
   <?include generated\close-app.wxi?>
+  <?include generated\prepare-programdata.wxi?>
 
   <Package Name="YtUnblock"
            Manufacturer="YtUnblock"
            Version="$(var.Version)"
-           ProductCode="5FEF9ADB-FC20-4C9E-AA9C-4F40E8D2A104"
+           ProductCode="$(var.ProductCode)"
            UpgradeCode="9BEAD1B7-090D-445C-B3CC-375064D2A46F"
            Scope="perMachine"
            Language="1049"
@@ -38,14 +39,22 @@
     <SummaryInformation Description="YtUnblock - YouTube without VPN" />
 
     <!--
-      Major upgrade from any older 1.x build (1.0.0-1.2.0). ProductCode is
-      fixed per version: 1.2.1 uses a new code while UpgradeCode stays the same,
-      so FindRelatedProducts finds the installed older product and
-      RemoveExistingProducts upgrades it. The generated Upgrade rows keep 1.2.1
-      itself out and block downgrades.
+      Major upgrade from any older 1.x build (1.0.0-1.2.1). ProductCode is
+      passed by build.ps1 as -d ProductCode: 1.2.1 keeps its historical code and
+      any other version gets a deterministic UUIDv5(UpgradeCode, version) so a
+      new version can never accidentally reuse an old ProductCode. UpgradeCode
+      stays the same, so FindRelatedProducts finds the installed older product
+      and RemoveExistingProducts upgrades it.
+
+      Schedule is afterInstallInitialize so the new package can show the
+      interactive close prompt (WixCloseApplications, sequenced right after
+      InstallInitialize and before RemoveExistingProducts) BEFORE the old
+      package is removed. In silent installs (UILevel < 3) the immediate
+      CloseAppBeforeUpgrade action closes the application before InstallValidate.
+      Downgrades stay blocked by the generated launch condition.
     -->
     <MajorUpgrade DowngradeErrorMessage="Установлена более новая версия YtUnblock. Удалите её перед установкой этой версии."
-                  Schedule="afterInstallValidate" />
+                  Schedule="afterInstallInitialize" />
 
 
 
@@ -175,17 +184,14 @@
     <!-- ================= Custom actions ================= -->
 
     <!--
-      BUG-41: never kill the application silently. util:CloseApplication stays
-      in the execute sequence only (WiX schedules Wix4CloseApplications before
-      InstallFiles, 3999, which is inside InstallInitialize..InstallFinalize).
-      It gives the standard prompt and WM_CLOSE + 5 s grace in interactive
-      installs and repairs.
-
-      A major upgrade removes the old product at RemoveExistingProducts (1401),
-      which is before InstallInitialize, and the old 1.1.1 package runs its own
-      silent taskkill during that removal. CloseAppBeforeUpgrade below therefore
-      closes the app immediately, before InstallValidate, while elevation has
-      not happened yet.
+      Interactive installs/repairs/uninstalls/upgrades (UILevel >= 3):
+      util:CloseApplication / WixCloseApplications asks for confirmation (or
+      closes with the standard close message) and waits up to 5 s. The action
+      is sequenced right after InstallInitialize and before
+      RemoveExistingProducts in InstallExecuteSequence, so it runs before the
+      old product is removed and before InstallFiles/RemoveFiles. The
+      close-app.ps1 actions below are restricted to UILevel < 3 (silent mode)
+      and never run before the prompt.
     -->
     <util:CloseApplication Id="CloseYtUnblock"
                            Target="YtUnblock.exe"
@@ -198,9 +204,10 @@
                            Condition="UILevel &gt;= 3" />
 
     <!--
-      Immediate soft close before RemoveExistingProducts. It runs in the client
-      process before InstallInitialize (sequence 1399), so it must not schedule
-      any MSI operation - it only sends WM_CLOSE, waits, terminates and logs.
+      Immediate soft close before InstallValidate for silent upgrades only
+      (UILevel < 3). Interactive upgrades are closed by WixCloseApplications
+      above, before RemoveExistingProducts. Runs in the client process before
+      InstallInitialize: it only sends WM_CLOSE, waits 5 s, terminates and logs.
     -->
     <CustomAction Id="CloseAppBeforeUpgrade"
                   Directory="System64Folder"
@@ -209,15 +216,8 @@
                   Return="ignore" />
 
     <!--
-      Soft close + log, always deferred as LocalSystem. This is the silent-mode
-      fallback and the source of the "application closed" line in
-      %ProgramData%\YtUnblock\logs\install-*.log.
-
-      The complete close command is passed as CustomActionData. ICE03 warns
-      about the nominal 255-char width of CustomAction.Target, but the MSI
-      database stores and returns the full string (build.ps1 reads it back);
-      a property indirection cannot carry the [System64Folder] reference,
-      because property values are not formatted recursively.
+      Silent-mode soft close + log (UILevel < 3), deferred as LocalSystem.
+      Interactive installs get the WixCloseApplications prompt instead.
     -->
     <CustomAction Id="CloseAppBeforeInstall"
                   BinaryRef="Wix4UtilCA_X64"
@@ -242,6 +242,25 @@
                  Before="CloseAppBeforeRemove"
                  Sequence="execute"
                  Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NoProfile -ExecutionPolicy Bypass -EncodedCommand $(var.CloseAppBase64)" />
+
+    <!--
+      Prepare %ProgramData%\YtUnblock before InstallFiles copies the zapret
+      bundle there: verify the existing root/tree, quarantine an untrusted
+      folder (pre-created by a non-admin user) and build the protected DACL
+      from scratch. Embedded as base64 by build.ps1 (the installed scripts do
+      not exist yet at this point of the execute sequence).
+    -->
+    <CustomAction Id="PrepareProgramData"
+                  BinaryRef="Wix4UtilCA_X64"
+                  DllEntry="WixQuietExec"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="check" />
+
+    <SetProperty Id="PrepareProgramData"
+                 Before="PrepareProgramData"
+                 Sequence="execute"
+                 Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NoProfile -ExecutionPolicy Bypass -EncodedCommand $(var.PrepareProgramDataBase64)" />
 
     <!-- Stop the old service before InstallFiles replaces a running executable. -->
     <CustomAction Id="StopServiceBeforeInstall"
@@ -319,42 +338,60 @@
                   DllEntry="WixQuietExec"
                   Execute="deferred"
                   Impersonate="no"
-                  Return="ignore" />
+                  Return="check" />
 
     <SetProperty Id="CleanupUninstall"
                  Before="CleanupUninstall"
                  Sequence="execute"
-                 Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NoProfile -ExecutionPolicy Bypass -File &quot;[CommonAppDataFolder]\YtUnblock\setup\service-ca.ps1&quot; -Action Uninstall -RemoveUserData [REMOVEUSERDATA]" />
+                 Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoLogo -NoProfile -ExecutionPolicy Bypass -File &quot;[CommonAppDataFolder]\YtUnblock\setup\service-ca.ps1&quot; -Action Uninstall -RemoveUserData [REMOVEUSERDATA] -UserSid &quot;[UserSID]&quot;" />
 
+    <!--
+      Execution order around the upgrade / close logic:
+
+        InstallInitialize (1500)
+        Wix4CloseApplications (1501)   interactive prompt/close, UILevel >= 3
+        RemoveExistingProducts (1502)  MajorUpgrade Schedule=afterInstallInitialize
+        PrepareProgramData (1503)      verify/quarantine ACL root before files
+        CloseAppBeforeInstall (3996)   silent-only close-app.ps1 (UILevel < 3)
+        StopServiceBeforeInstall (3998)
+        InstallFiles (4000)
+        EnsureWebView2 -> ConfigureService -> RollbackService
+        ...
+        CleanupUninstall (3502)        REMOVE=ALL AND NOT UPGRADINGPRODUCTCODE
+    -->
     <InstallExecuteSequence>
-      <Custom Action="CloseAppBeforeUpgrade" Before="InstallValidate" Condition="WIX_UPGRADE_DETECTED" />
-      <Custom Action="CloseAppBeforeInstall" Before="InstallFiles" Condition="NOT REMOVE~=&quot;ALL&quot;" />
+      <!-- Interactive close prompt/close before the old product is removed. -->
+      <Custom Action="override Wix4CloseApplications_X64" Before="RemoveExistingProducts" />
+      <Custom Action="CloseAppBeforeUpgrade" Before="InstallValidate" Condition="WIX_UPGRADE_DETECTED AND UILevel &lt; 3" />
+      <Custom Action="PrepareProgramData" After="RemoveExistingProducts" Condition="NOT REMOVE~=&quot;ALL&quot;" />
+      <Custom Action="CloseAppBeforeInstall" Before="InstallFiles" Condition="NOT REMOVE~=&quot;ALL&quot; AND UILevel &lt; 3" />
       <Custom Action="StopServiceBeforeInstall" Before="InstallFiles" Condition="NOT REMOVE~=&quot;ALL&quot;" />
       <Custom Action="EnsureWebView2" After="InstallFiles" Condition="NOT REMOVE~=&quot;ALL&quot;" />
       <Custom Action="ConfigureService" After="WriteRegistryValues" Condition="NOT REMOVE~=&quot;ALL&quot;" />
       <Custom Action="RollbackService" After="ConfigureService" Condition="NOT Installed AND NOT REMOVE~=&quot;ALL&quot;" />
 
-      <Custom Action="CloseAppBeforeRemove" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot;" />
+      <Custom Action="CloseAppBeforeRemove" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot; AND UILevel &lt; 3" />
       <Custom Action="StopServiceBeforeRemove" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot;" />
       <Custom Action="CleanupUninstall" After="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>
-
-    <InstallUISequence>
-      <!--
-        Never schedule WixCloseApplications/Wix4CloseApplicationsDeferred here:
-        the Restart Manager helper calls back into the MSI script and Windows
-        Installer rejects it before InstallInitialize (error 2762, then 1603).
-        The application is closed by the execute-sequence actions below.
-      -->
-      <Show Dialog="RemoveOptionsDlg" After="MaintenanceWelcomeDlg" Condition="REMOVE~=&quot;ALL&quot;" />
-    </InstallUISequence>
 
     <!-- ================= UI ================= -->
 
     <ui:WixUI Id="WixUI_FeatureTree" />
 
+    <!--
+      RemoveOptionsDlg is not listed in InstallUISequence at all: it is reached
+      from MaintenanceTypeDlg.RemoveButton via a higher-Order NewDialog publish
+      (Windows Installer evaluates same-event publishes from the highest Order
+      down and stops at the first true one, so RemoveOptionsDlg replaces the
+      built-in transition to VerifyReadyDlg). From RemoveOptionsDlg the user
+      continues to VerifyReadyDlg (where Remove=All is set) or goes Back to
+      MaintenanceTypeDlg. Both msiexec /i -> maintenance -> remove and
+      msiexec /x follow this chain.
+    -->
     <UI Id="YtUnblockCustomUI">
-      <!-- Dialog shown in the remove flow before the progress page. -->
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="RemoveOptionsDlg" Order="2" />
+
       <Dialog Id="RemoveOptionsDlg" Width="370" Height="270" Title="Удаление YtUnblock" NoMinimize="yes">
         <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
         <Control Id="Title" Type="Text" X="15" Y="6" Width="200" Height="15" Transparent="yes" NoPrefix="yes" Text="Удаление YtUnblock" />
@@ -367,8 +404,11 @@
         <Control Id="Note" Type="Text" X="20" Y="126" Width="330" Height="70" Transparent="yes" NoPrefix="yes"
                  Text="Если флажок снят, настройки, история и профиль браузера сохранятся. Служба YtUnblockSvc, файлы программы и бандл zapret удаляются в любом случае." />
 
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="Назад">
+          <Publish Event="NewDialog" Value="MaintenanceTypeDlg" Order="1" />
+        </Control>
         <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="Удалить">
-          <Publish Event="EndDialog" Value="Return" Order="1" />
+          <Publish Event="NewDialog" Value="VerifyReadyDlg" Order="1" />
         </Control>
         <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Отмена">
           <Publish Event="SpawnDialog" Value="CancelDlg" />

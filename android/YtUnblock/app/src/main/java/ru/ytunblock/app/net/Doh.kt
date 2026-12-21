@@ -76,6 +76,10 @@ object Doh {
 
     private const val TAG = "Doh"
     private const val PER_PROVIDER_TIMEOUT_MS = 3_000L
+    /** Общий дедлайн резолва A+AAAA: провайдеры и туннель не могут растянуть его на десятки секунд. */
+    private const val RESOLVE_DEADLINE_MS = 7_000L
+    private const val MAX_CACHE_ENTRIES = 256
+    private const val LOCK_STRIPES = 64
     private const val MAX_CACHE_MS = 5 * 60 * 1000L
     private const val NEGATIVE_CACHE_MS = 60 * 1000L
     private const val MIN_CACHE_MS = 30 * 1000L
@@ -109,8 +113,13 @@ object Doh {
     }
 
     private val cache = ConcurrentHashMap<String, Entry>()
-    private val locks = ConcurrentHashMap<String, Any>()
+    // Фиксированный набор striped-локов: не растёт от числа имён.
+    private val lockStripes = Array(LOCK_STRIPES) { Any() }
+    private val cacheLock = Any()
     private val timeoutClients = ConcurrentHashMap<Boolean, OkHttpClient>()
+
+    private fun lockFor(key: String): Any =
+        lockStripes[(key.hashCode() and Int.MAX_VALUE) % LOCK_STRIPES]
 
     private val _status = MutableStateFlow<DohStatus?>(null)
 
@@ -130,13 +139,14 @@ object Doh {
         }
 
         val started = System.nanoTime()
+        val deadlineNanos = started + TimeUnit.MILLISECONDS.toNanos(RESOLVE_DEADLINE_MS)
         if (fresh) {
             cache.remove("$TYPE_A|$name")
             cache.remove("$TYPE_AAAA|$name")
         }
-        val v4 = lookup(name, TYPE_A)
+        val v4 = lookup(name, TYPE_A, deadlineNanos)
         // Если A не ответил вообще, AAAA с большой вероятностью тоже: не ждём.
-        val v6 = if (v4.ok || v4.error == null) lookup(name, TYPE_AAAA) else negative()
+        val v6 = if (v4.ok || v4.error == null) lookup(name, TYPE_AAAA, deadlineNanos) else negative()
         val addresses = limitForConnect(
             (v4.addresses + v6.addresses)
                 .distinctBy { it.hostAddress }
@@ -231,7 +241,7 @@ object Doh {
 
     // --------------------------------------------------------------- запросы
 
-    private fun lookup(host: String, type: Int): Entry {
+    private fun lookup(host: String, type: Int, deadlineNanos: Long): Entry {
         val key = "$type|$host"
         cache[key]?.let { entry ->
             if (entry.expiresAt > System.currentTimeMillis()) {
@@ -241,7 +251,7 @@ object Doh {
             cache.remove(key)
         }
         // Один запрос на имя, даже если несколько сокетов просят его сразу.
-        val lock = locks.getOrPut(key) { Any() }
+        val lock = lockFor(key)
         return synchronized(lock) {
             cache[key]?.let { entry ->
                 if (entry.expiresAt > System.currentTimeMillis()) {
@@ -249,20 +259,44 @@ object Doh {
                     return@synchronized entry.copy(cached = true)
                 }
             }
-            val entry = query(host, type)
-            cache[key] = entry
+            val entry = query(host, type, deadlineNanos)
+            putCache(key, entry)
             entry
+        }
+    }
+
+    /** Кладёт запись в кэш и не даёт ему расти бесконечно. */
+    private fun putCache(key: String, entry: Entry) {
+        cache[key] = entry
+        if (cache.size <= MAX_CACHE_ENTRIES) return
+        synchronized(cacheLock) {
+            if (cache.size <= MAX_CACHE_ENTRIES) return
+            val now = now()
+            val iterator = cache.entries.iterator()
+            while (iterator.hasNext()) {
+                if (iterator.next().value.expiresAt <= now) iterator.remove()
+            }
+            while (cache.size > MAX_CACHE_ENTRIES) {
+                val oldest = cache.entries.minByOrNull { it.value.expiresAt } ?: break
+                cache.remove(oldest.key)
+            }
         }
     }
 
     private fun typeLabel(type: Int): String = if (type == TYPE_AAAA) "AAAA" else "A"
 
-    private fun query(host: String, type: Int): Entry {
+    private fun query(host: String, type: Int, deadlineNanos: Long): Entry {
         val started = System.nanoTime()
         var lastError: String? = null
-        for (provider in PROVIDERS) {
+        loop@ for (provider in PROVIDERS) {
             for (tunnel in tunnelModes()) {
-                val attempt = runCatching { fetch(provider, host, type, tunnel) }
+                val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
+                if (remainingMs < 50L) {
+                    lastError = lastError ?: "таймаут резолва"
+                    break@loop
+                }
+                val attemptTimeout = minOf(PER_PROVIDER_TIMEOUT_MS, remainingMs)
+                val attempt = runCatching { fetch(provider, host, type, tunnel, attemptTimeout) }
                 val response = attempt.getOrNull()
                 if (response != null) {
                     val elapsed = (System.nanoTime() - started) / 1_000_000
@@ -304,7 +338,13 @@ object Doh {
         val nxdomain: Boolean,
     )
 
-    private fun fetch(provider: Provider, host: String, type: Int, tunnel: Boolean): Response {
+    private fun fetch(
+        provider: Provider,
+        host: String,
+        type: Int,
+        tunnel: Boolean,
+        timeoutMs: Long,
+    ): Response {
         val typeName = if (type == TYPE_AAAA) "AAAA" else "A"
         val url = "${provider.url}?name=${URLEncoder.encode(host, "UTF-8")}&type=$typeName"
         val request = Request.Builder()
@@ -312,7 +352,10 @@ object Doh {
             .header("Accept", "application/dns-json")
             .header("User-Agent", UA)
             .build()
-        client(tunnel).newCall(request).execute().use { response ->
+        val call = client(tunnel).newCall(request)
+        // Ограничиваем попытку остатком общего дедлайна резолва.
+        call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
+        call.execute().use { response ->
             if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
             val body = response.body?.string().orEmpty()
             if (body.isBlank()) throw IOException("пустой ответ")

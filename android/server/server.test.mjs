@@ -37,18 +37,31 @@ function sha256(buffer) {
   return crypto.createHash('sha256').update(buffer).digest('hex');
 }
 
+function stableDate(ageMs = 10000) {
+  return new Date(Date.now() - ageMs);
+}
+
 async function makeTempDir(t) {
   const directory = await fsp.mkdtemp(path.join(os.tmpdir(), 'ytunblock-server-test-'));
   t.after(() => fsp.rm(directory, { recursive: true, force: true }));
   return directory;
 }
 
-async function startFixtureServer(distDir) {
+/**
+ * Write an APK and backdate its mtime: the server only serves files whose mtime
+ * is older than APK_STABLE_AGE_MS so that partially copied APKs are ignored.
+ */
+async function writeStableApk(filePath, data, mtime = stableDate(15000)) {
+  await fsp.writeFile(filePath, data);
+  await fsp.utimes(filePath, mtime, mtime);
+}
+
+async function startFixtureServer(distDir, overrides = {}) {
   const handler = createApp({
     distDir,
     publicDir: PUBLIC_DIR,
-    versionCodesPath: VERSION_CODES_PATH,
-    notesPath: NOTES_PATH,
+    versionCodesPath: overrides.versionCodesPath ?? VERSION_CODES_PATH,
+    notesPath: overrides.notesPath ?? NOTES_PATH,
     lanHost: '192.168.1.100',
     port: 8080,
   });
@@ -67,7 +80,7 @@ async function startFixtureServer(distDir) {
   };
 }
 
-test('detectLanHost prefers private LAN IPv4 addresses and falls back safely', () => {
+test('detectLanHost prefers physical LAN IPv4, filters virtual/Tailscale and honors routeAddress', () => {
   assert.equal(detectLanHost({}), '192.168.1.100');
   assert.equal(detectLanHost({ lo: [{ address: '127.0.0.1', family: 'IPv4', internal: true }] }), '192.168.1.100');
   assert.equal(detectLanHost({
@@ -84,6 +97,38 @@ test('detectLanHost prefers private LAN IPv4 addresses and falls back safely', (
     ],
   }), '10.1.2.3');
   assert.equal(detectLanHost({ eth0: [{ address: '172.20.0.1', family: 'IPv4', internal: false }] }), '172.20.0.1');
+
+  // Tailscale / CGNAT 100.64.0.0/10 is never offered as the LAN address.
+  assert.equal(detectLanHost({
+    tailscale0: [{ address: '100.100.1.1', family: 'IPv4', internal: false }],
+    eth0: [{ address: '192.168.31.42', family: 'IPv4', internal: false }],
+  }), '192.168.31.42');
+  assert.equal(detectLanHost({
+    tailscale0: [{ address: '100.64.0.10', family: 'IPv4', internal: false }],
+  }), '192.168.1.100');
+
+  // Virtual adapters (Hyper-V/WSL/VMware/VirtualBox) are deprioritized even
+  // when their address looks like a usual private LAN.
+  assert.equal(detectLanHost({
+    'vEthernet (Default Switch)': [{ address: '192.168.56.1', family: 'IPv4', internal: false }],
+    'Wi-Fi': [{ address: '10.0.0.15', family: 'IPv4', internal: false }],
+  }), '10.0.0.15');
+  assert.equal(detectLanHost({
+    'VMware Network Adapter VMnet8': [{ address: '192.168.229.1', family: 'IPv4', internal: false }],
+    'VirtualBox Host-Only Network': [{ address: '192.168.56.1', family: 'IPv4', internal: false }],
+    eth0: [{ address: '172.24.5.9', family: 'IPv4', internal: false }],
+  }), '172.24.5.9');
+
+  // The default-route interface wins over the 192.168 > 10 > 172 preference.
+  assert.equal(detectLanHost({
+    eth0: [{ address: '10.8.0.5', family: 'IPv4', internal: false }],
+    wlan0: [{ address: '192.168.1.20', family: 'IPv4', internal: false }],
+  }, { routeAddress: '10.8.0.5' }), '10.8.0.5');
+  // Unknown routeAddress falls back to the regular preference.
+  assert.equal(detectLanHost({
+    eth0: [{ address: '10.8.0.5', family: 'IPv4', internal: false }],
+    wlan0: [{ address: '192.168.1.20', family: 'IPv4', internal: false }],
+  }, { routeAddress: '172.16.9.9' }), '192.168.1.20');
 });
 
 test('APK name parsing accepts web and legacy builds and rejects everything else', () => {
@@ -165,7 +210,7 @@ test('selection prefers web builds, then highest semver, then newest mtime', () 
   ]);
 });
 
-test('version-codes.json maps releases and unknown versions get a safe fallback', async () => {
+test('version-codes.json maps releases and unknown versions never get a computed code', async () => {
   const mapping = JSON.parse(await fsp.readFile(VERSION_CODES_PATH, 'utf8'));
   assert.equal(mapping['1.0.0'], 1);
   assert.equal(mapping['1.1.0'], 2);
@@ -173,12 +218,23 @@ test('version-codes.json maps releases and unknown versions get a safe fallback'
   assert.equal(mapping['1.2.0'], 4);
   assert.equal(mapping['1.2.1'], 5);
 
+  assert.equal(resolveVersionCode('1.1.1', mapping), 3);
   assert.equal(resolveVersionCode('1.2.0', mapping), 4);
   assert.equal(resolveVersionCode('1.2.1', mapping), 5);
-  assert.equal(resolveVersionCode('1.2.2', mapping), 10202);
-  assert.equal(resolveVersionCode('1.3.0', mapping), 10300);
-  assert.equal(resolveVersionCode('2.0.0', mapping), 20000);
-  assert.equal(resolveVersionCode('garbage', mapping), 0);
+
+  // No computed fallbacks: an unmapped version must not yield 10201/10202/...
+  // (that is larger than real codes and causes an endless update prompt).
+  const fixedMapping = { '1.0.0': 1, '1.1.0': 2, '1.1.1': 3, '1.2.0': 4, '1.2.1': 5 };
+  assert.equal(resolveVersionCode('1.2.2', fixedMapping), null);
+  assert.equal(resolveVersionCode('1.3.0', fixedMapping), null);
+  assert.equal(resolveVersionCode('2.0.0', fixedMapping), null);
+  assert.equal(resolveVersionCode('1.2.1', fixedMapping), 5);
+  assert.equal(resolveVersionCode('garbage', mapping), null);
+  assert.equal(resolveVersionCode('1.2.0', {}), null);
+  assert.equal(resolveVersionCode('1.2.0', { '1.2.0': -1 }), null);
+  assert.equal(resolveVersionCode('1.2.0', { '1.2.0': '4' }), null);
+  assert.equal(resolveVersionCode('1.2.0', null), null);
+  assert.equal(resolveVersionCode('1.2.0', { '1.2.0': 4 }), 4);
 
   const notes = JSON.parse(await fsp.readFile(NOTES_PATH, 'utf8'));
   assert.equal(notes['1.2.0'], 'Кнопки встроены в интерфейс YouTube, обновлённые экраны, обновление по сети');
@@ -222,8 +278,8 @@ test('HTTP API: selects newest web APK, serves page/update/range and picks up a 
   const file120 = makeBuffer(5000, 2);
   const file130 = makeBuffer(6000, 3);
 
-  await fsp.writeFile(path.join(distDir, 'YtUnblock-android-1.1.1-web.apk'), file111);
-  await fsp.writeFile(path.join(distDir, 'YtUnblock-android-1.2.0-web.apk'), file120);
+  await writeStableApk(path.join(distDir, 'YtUnblock-android-1.1.1-web.apk'), file111, stableDate(30000));
+  await writeStableApk(path.join(distDir, 'YtUnblock-android-1.2.0-web.apk'), file120, stableDate(25000));
   await fsp.writeFile(path.join(distDir, 'readme.txt'), 'not an apk');
   await fsp.writeFile(path.join(distDir, 'YtUnblockCompanion-debug.apk'), 'not served');
   await fsp.writeFile(path.join(distDir, 'server.mjs'), 'TOP-SECRET-INSIDE-DIST');
@@ -371,6 +427,16 @@ test('HTTP API: selects newest web APK, serves page/update/range and picks up a 
     assert.ok(!html.includes('https://'), 'no external CDN/URLs');
   }
 
+  // Concurrent requests share the in-flight hash promise and stay consistent
+  {
+    const results = await Promise.all(Array.from({ length: 6 }, () => fetch(`${base}/update.json`).then((r) => r.json())));
+    for (const json of results) {
+      assert.equal(json.versionName, '1.2.0');
+      assert.equal(json.versionCode, 4);
+      assert.equal(json.sha256, sha256(file120));
+    }
+  }
+
   // Method and 404 handling
   {
     const post = await fetch(`${base}/`, { method: 'POST' });
@@ -401,19 +467,18 @@ test('HTTP API: selects newest web APK, serves page/update/range and picks up a 
     }
   }
 
-  // Dropping a newer APK switches update.json and /download without a restart
+  // Dropping a newer APK with an unmapped version switches the page and
+  // /download, but /update.json refuses to invent a versionCode (503).
   {
-    await fsp.writeFile(path.join(distDir, 'YtUnblock-android-1.3.0-web.apk'), file130);
+    await writeStableApk(path.join(distDir, 'YtUnblock-android-1.3.0-web.apk'), file130, stableDate(5000));
 
     const updateResponse = await fetch(`${base}/update.json`);
-    assert.equal(updateResponse.status, 200);
+    assert.equal(updateResponse.status, 503);
+    assert.equal(updateResponse.headers.get('cache-control'), 'no-store');
     const json = await updateResponse.json();
-    assert.equal(json.versionName, '1.3.0');
-    assert.equal(json.versionCode, 10300); // unknown version -> computed fallback
-    assert.equal(json.apkUrl, '/YtUnblock-android-1.3.0-web.apk');
-    assert.equal(json.sha256, sha256(file130));
-    assert.equal(json.size, file130.length);
-    assert.equal(json.notes, 'Обновление YtUnblock для Android.');
+    assert.equal(json.error, 'version_code_unavailable');
+    assert.equal(json.versionCode, undefined);
+    assert.equal(json.apkUrl, undefined);
 
     const redirect = await fetch(`${base}/download`, { redirect: 'manual' });
     assert.equal(redirect.status, 302);
@@ -423,6 +488,7 @@ test('HTTP API: selects newest web APK, serves page/update/range and picks up a 
     assert.ok(page.includes('v1.3.0'));
     assert.ok(page.includes('href="/YtUnblock-android-1.3.0-web.apk"'));
     assert.ok(page.includes(sha256(file130)));
+    assert.ok(!page.includes('10201'));
 
     // Previous version stays directly downloadable by its own name.
     const oldResponse = await fetch(apkUrl);
@@ -430,16 +496,19 @@ test('HTTP API: selects newest web APK, serves page/update/range and picks up a 
     assert.deepEqual(Buffer.from(await oldResponse.arrayBuffer()), file120);
   }
 
-  // Replacing the file with new content invalidates the SHA-256 cache (mtime changes)
+  // Replacing a mapped file with new content invalidates the SHA-256 cache (mtime changes)
   {
+    await fsp.rm(path.join(distDir, 'YtUnblock-android-1.3.0-web.apk'), { force: true });
     const replacement = makeBuffer(6000, 77);
-    const replacementPath = path.join(distDir, 'YtUnblock-android-1.3.0-web.apk');
-    await fsp.writeFile(replacementPath, replacement);
-    const future = new Date(Date.now() + 5000);
-    await fsp.utimes(replacementPath, future, future);
-    const json = await (await fetch(`${base}/update.json`)).json();
+    await writeStableApk(path.join(distDir, 'YtUnblock-android-1.2.0-web.apk'), replacement, stableDate(8000));
+    const response = await fetch(`${base}/update.json`);
+    assert.equal(response.status, 200);
+    const json = await response.json();
+    assert.equal(json.versionName, '1.2.0');
+    assert.equal(json.versionCode, 4);
     assert.equal(json.sha256, sha256(replacement));
-    assert.notEqual(json.sha256, sha256(file130));
+    assert.notEqual(json.sha256, sha256(file120));
+    assert.equal(json.size, replacement.length);
   }
 
   // Removing every recognized APK shows a clear empty state
@@ -469,10 +538,104 @@ test('HTTP API: selects newest web APK, serves page/update/range and picks up a 
   }
 });
 
+test('freshly written APK is ignored until its mtime is stable', async (t) => {
+  const distDir = await makeTempDir(t);
+  const file = makeBuffer(2048, 5);
+  const apkPath = path.join(distDir, 'YtUnblock-android-1.2.1-web.apk');
+  await fsp.writeFile(apkPath, file); // mtime = now, still "being copied"
+
+  const fixture = await startFixtureServer(distDir);
+  t.after(() => fixture.close());
+
+  const early = await fetch(`${fixture.base}/update.json`);
+  assert.equal(early.status, 404);
+  const earlyPage = await (await fetch(`${fixture.base}/`)).text();
+  assert.ok(earlyPage.includes('APK ещё не собран'));
+
+  const past = stableDate(10000);
+  await fsp.utimes(apkPath, past, past);
+
+  const ready = await fetch(`${fixture.base}/update.json`);
+  assert.equal(ready.status, 200);
+  const json = await ready.json();
+  assert.equal(json.versionName, '1.2.1');
+  assert.equal(json.versionCode, 5);
+  assert.equal(json.sha256, sha256(file));
+});
+
+test('missing, broken or incomplete version-codes.json returns 503 and logs only once', async (t) => {
+  const distDir = await makeTempDir(t);
+  const mapDir = await makeTempDir(t);
+  const mapPath = path.join(mapDir, 'version-codes.json');
+  const file120 = makeBuffer(3000, 11);
+  await writeStableApk(path.join(distDir, 'YtUnblock-android-1.2.0-web.apk'), file120);
+
+  const warnings = [];
+  const originalWarn = console.warn;
+  console.warn = (...args) => {
+    warnings.push(args.map(String).join(' '));
+  };
+  t.after(() => {
+    console.warn = originalWarn;
+  });
+
+  const fixture = await startFixtureServer(distDir, { versionCodesPath: mapPath });
+  t.after(() => fixture.close());
+  const { base } = fixture;
+  const unreadableWarnings = () => warnings.filter((line) => line.includes('version-codes.json не прочитан')).length;
+  const unknownVersionWarnings = () => warnings.filter((line) => line.includes('отсутствует в version-codes.json')).length;
+
+  // 1. File does not exist yet -> 503, no false update, one log line.
+  for (let i = 0; i < 3; i += 1) {
+    const response = await fetch(`${base}/update.json`);
+    assert.equal(response.status, 503);
+    const json = await response.json();
+    assert.equal(json.error, 'version_code_unavailable');
+    assert.equal(json.versionCode, undefined);
+  }
+  assert.equal(unreadableWarnings(), 1, 'missing version-codes.json must be logged once');
+  assert.equal(unknownVersionWarnings(), 1, 'unknown version must be logged once');
+  assert.equal((await fetch(`${base}/`)).status, 200, 'page still works');
+  assert.equal((await fetch(`${base}/download`, { redirect: 'manual' })).status, 302);
+
+  // 2. Broken JSON -> still 503, one additional log line for the new error.
+  await fsp.writeFile(mapPath, '{ this is not json');
+  for (let i = 0; i < 3; i += 1) {
+    const response = await fetch(`${base}/update.json`);
+    assert.equal(response.status, 503);
+    assert.equal((await response.json()).error, 'version_code_unavailable');
+  }
+  assert.equal(unreadableWarnings(), 2, 'broken JSON must be logged once per distinct error');
+  assert.equal(unknownVersionWarnings(), 1);
+
+  // 3. Valid JSON without the current version -> 503, logged once.
+  await fsp.writeFile(mapPath, JSON.stringify({ '1.0.0': 1 }));
+  for (let i = 0; i < 3; i += 1) {
+    const response = await fetch(`${base}/update.json`);
+    assert.equal(response.status, 503);
+    assert.equal((await response.json()).error, 'version_code_unavailable');
+  }
+  assert.equal(unknownVersionWarnings(), 1);
+
+  // 4. Invalid value type for the version -> ignored, still 503.
+  await fsp.writeFile(mapPath, JSON.stringify({ '1.2.0': '4' }));
+  assert.equal((await fetch(`${base}/update.json`)).status, 503);
+
+  // 5. Fixed mapping -> update.json works again with the mapped code.
+  await fsp.writeFile(mapPath, JSON.stringify({ '1.2.0': 4 }));
+  const ok = await fetch(`${base}/update.json`);
+  assert.equal(ok.status, 200);
+  const json = await ok.json();
+  assert.equal(json.versionName, '1.2.0');
+  assert.equal(json.versionCode, 4);
+  assert.equal(json.sha256, sha256(file120));
+  assert.equal(json.size, file120.length);
+});
+
 test('legacy APK is used when no web build exists, and missing dist is handled gracefully', async (t) => {
   const distDir = await makeTempDir(t);
   const legacy = makeBuffer(2048, 9);
-  await fsp.writeFile(path.join(distDir, 'YtUnblock-android-1.0.0.apk'), legacy);
+  await writeStableApk(path.join(distDir, 'YtUnblock-android-1.0.0.apk'), legacy);
 
   const fixture = await startFixtureServer(distDir);
   t.after(() => fixture.close());

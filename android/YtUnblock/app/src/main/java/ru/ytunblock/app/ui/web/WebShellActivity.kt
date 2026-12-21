@@ -54,6 +54,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -108,10 +109,15 @@ class WebShellActivity :
     private val mainExecutor = Executor { runOnUiThread(it) }
 
     private var tunnelJob: Job? = null
+    private var retryJob: Job? = null
+    private var tunnelWatchJob: Job? = null
     private var eventsJob: Job? = null
     private var statusJob: Job? = null
 
     private var proxyApplied = false
+    /** Идёт намеренный перезапуск туннеля — падение порта в это время не ошибка. */
+    @Volatile
+    private var retryInProgress = false
     /** Порт туннеля, 0 — ещё не готов. */
     private var port = 0
     private var startUrl: String = HOME_URL
@@ -160,6 +166,7 @@ class WebShellActivity :
         webView.webChromeClient = shellChrome
 
         watchTunnelStatus()
+        watchTunnelHealth()
         startTunnel()
         askNotificationPermission()
         // Автопроверка обновлений в фоне, не блокирует загрузку YouTube.
@@ -174,11 +181,17 @@ class WebShellActivity :
             Manifest.permission.POST_NOTIFICATIONS,
         ) == PackageManager.PERMISSION_GRANTED
         if (granted) return
+        // Спрашиваем один раз, а не на каждом onCreate.
+        val prefs = getSharedPreferences(UI_PREFS, MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_NOTIF_ASKED, false)) return
+        var requested = false
         runCatching {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATIONS)
+            requested = true
         }.onFailure {
             Log.d(TAG, "запрос POST_NOTIFICATIONS не отправлен: ${it.javaClass.simpleName}")
         }
+        if (requested) prefs.edit().putBoolean(KEY_NOTIF_ASKED, true).apply()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -194,6 +207,7 @@ class WebShellActivity :
     override fun onResume() {
         super.onResume()
         inForeground = true
+        if (::webView.isInitialized) runCatching { webView.onResume() }
         startEventPump()
         focusWebView()
         reconcileAutoBackground()
@@ -202,9 +216,12 @@ class WebShellActivity :
     }
 
     override fun onPause() {
-        // Тик наблюдателя оставляем (1 с), но JS больше не дёргаем.
+        // В фоне не крутим опрос состояния плеера и не дёргаем JS.
         pageVisible = false
         inForeground = false
+        eventsJob?.cancel()
+        eventsJob = null
+        if (::webView.isInitialized) runCatching { webView.onPause() }
         runCatching { CookieManager.getInstance().flush() }
         super.onPause()
     }
@@ -226,6 +243,8 @@ class WebShellActivity :
             bridge.setUpdateHandler(null)
         }
         tunnelJob?.cancel()
+        retryJob?.cancel()
+        tunnelWatchJob?.cancel()
         eventsJob?.cancel()
         statusJob?.cancel()
         logJob?.cancel()
@@ -618,24 +637,27 @@ class WebShellActivity :
 
     /**
      * Пока виден loadingView, показываем в нём статус сервиса: при первом
-     * запуске там идёт «Подбираем стратегию N/6…».
+     * запуске там идёт «Подбираем стратегию N/6…». Подписка событийная —
+     * без постоянного опроса по таймеру.
      */
     private fun watchTunnelStatus() {
         statusJob?.cancel()
         statusJob = scope.launch {
-            while (isActive) {
-                if (loadingView.visibility == View.VISIBLE) {
-                    val status = WebTunnelController.status.value.trim()
-                    val text = if (status.isBlank() || status == "Выключено") {
-                        "Подключаем обход…"
-                    } else {
-                        "Подключаем обход…\n$status"
-                    }
-                    if (loadingView.text?.toString() != text) loadingView.text = text
-                }
-                delay(250)
+            WebTunnelController.status.collect { status ->
+                renderLoadingStatus(status)
             }
         }
+    }
+
+    private fun renderLoadingStatus(statusRaw: String) {
+        if (!::loadingView.isInitialized || loadingView.visibility != View.VISIBLE) return
+        val status = statusRaw.trim()
+        val text = if (status.isBlank() || status == "Выключено") {
+            "Подключаем обход…"
+        } else {
+            "Подключаем обход…\n$status"
+        }
+        if (loadingView.text?.toString() != text) loadingView.text = text
     }
 
     /** Сбрасывает подобранную стратегию и перезапускает туннель с подбором. */
@@ -663,7 +685,8 @@ class WebShellActivity :
             domStorageEnabled = true
             databaseEnabled = true
             mediaPlaybackRequiresUserGesture = false
-            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            // HTTPS-страницы YouTube не должны грузить http-подресурсы.
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             // Ширина layout viewport = ширине WebView: без «широкого» вьюпорта
             // и overview-режима, которые давали планшетную вёрстку и зум.
             useWideViewPort = false
@@ -687,6 +710,7 @@ class WebShellActivity :
 
     private fun startTunnel() {
         port = 0
+        retryInProgress = false
         showLoading(true)
         TunnelLog.add("web", "старт туннеля, ждём до ${TUNNEL_TIMEOUT_MS / 1000} с")
         TunnelLog.add(
@@ -701,17 +725,28 @@ class WebShellActivity :
 
         tunnelJob?.cancel()
         tunnelJob = scope.launch {
-            val ready = withTimeoutOrNull(TUNNEL_TIMEOUT_MS) {
-                WebTunnelController.httpPort.first { it > 0 }
+            // Ждём либо порт, либо явный отказ сервиса — не 60 секунд впустую.
+            val result = withTimeoutOrNull(TUNNEL_TIMEOUT_MS) {
+                combine(WebTunnelController.httpPort, WebTunnelController.status) { p, s ->
+                    p to s
+                }.first { (p, s) ->
+                    p > 0 || s == "Ошибка" || s == "Выключено" || s.startsWith("остановлен")
+                }
             }
             if (!isActive) return@launch
-            if (ready == null || ready <= 0) {
-                val status = WebTunnelController.status.value.orEmpty().trim()
-                TunnelLog.add("web", "таймаут туннеля: ${status.ifBlank { "нет статуса" }}")
+            val ready = result?.first ?: 0
+            if (result == null || ready <= 0) {
+                val status = result?.second?.trim().orEmpty()
+                    .ifBlank { WebTunnelController.status.value.orEmpty().trim() }
+                TunnelLog.add("web", "туннель не запустился: ${status.ifBlank { "таймаут" }}")
                 val message = buildString {
-                    append("Обход не запустился за ")
-                    append(TUNNEL_TIMEOUT_MS / 1000)
-                    append(" с.")
+                    if (result != null) {
+                        append("Обход не запустился.")
+                    } else {
+                        append("Обход не запустился за ")
+                        append(TUNNEL_TIMEOUT_MS / 1000)
+                        append(" с.")
+                    }
                     if (status.isNotBlank()) append('\n').append(status)
                 }
                 showError(message)
@@ -724,25 +759,65 @@ class WebShellActivity :
     }
 
     private fun retryTunnel() {
+        if (isFinishing || isDestroyed) return
         TunnelLog.add("web", "повтор: перезапуск туннеля")
+        retryJob?.cancel()
+        tunnelJob?.cancel()
+        tunnelJob = null
+        retryInProgress = true
         errorPanel.visibility = View.GONE
         showLoading(true)
         clearProxy()
-        scope.launch {
+        retryJob = scope.launch {
             runCatching { WebTunnelController.stop(this@WebShellActivity) }
-            // Cleanup ciadpi/прокси при подборе может занять секунды: ждём
-            // финальный статус, а не фиксированную паузу.
+            // Cleanup ciadpi/прокси может занять секунды: ждём финальный статус.
             withTimeoutOrNull(6_000) {
-                WebTunnelController.status.first { it == "Выключено" }
+                WebTunnelController.status.first {
+                    it == "Выключено" || it == "Ошибка" || it.startsWith("остановлен")
+                }
             }
+            if (!isActive) return@launch
             // Даём сервису завершиться: иначе start() уйдёт в экземпляр,
             // который уже останавливается.
             delay(700)
+            if (!isActive || isFinishing || isDestroyed) return@launch
             startTunnel()
         }
     }
 
+    /**
+     * Следит за туннелем после успешного старта: если порт пропал (ciadpi умер
+     * или сервис остановился), снимаем ProxyOverride и показываем ошибку с
+     * кнопкой «Повторить», а не оставляем WebView на мёртвом порту.
+     */
+    private fun watchTunnelHealth() {
+        tunnelWatchJob?.cancel()
+        tunnelWatchJob = scope.launch {
+            var hadPort = WebTunnelController.httpPort.value > 0
+            WebTunnelController.httpPort.collect { p ->
+                if (p > 0) {
+                    hadPort = true
+                    return@collect
+                }
+                if (!hadPort) return@collect
+                hadPort = false
+                if (isFinishing || isDestroyed) return@collect
+                if (retryInProgress || retryJob?.isActive == true) return@collect
+                val status = WebTunnelController.status.value.trim()
+                TunnelLog.add(
+                    "web",
+                    "туннель остановился после старта (${status.ifBlank { "нет статуса" }})",
+                )
+                tunnelJob?.cancel()
+                port = 0
+                clearProxy()
+                showError("Обход остановился: ${status.ifBlank { "неизвестная причина" }}")
+            }
+        }
+    }
+
     private fun applyProxy(proxyPort: Int) {
+        if (isFinishing || isDestroyed) return
         val supported = runCatching {
             WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)
         }.getOrDefault(false)
@@ -758,31 +833,74 @@ class WebShellActivity :
             .addBypassRule("127.0.0.1")
             .build()
 
+        val epoch = ++proxyEpoch
+        proxyPending = true
         val listener = Runnable {
-            proxyApplied = true
-            TunnelLog.add("web", "прокси применён: 127.0.0.1:$proxyPort")
-            val target = pendingJump ?: startUrl
-            pendingJump = null
-            startUrl = target
-            loadStart()
+            onProxyOverrideResult(proxyPort, epoch, applied = true)
         }
         runCatching {
             ProxyController.getInstance().setProxyOverride(config, mainExecutor, listener)
         }.onFailure {
             Log.w(TAG, "прокси не включился: ${it.message}")
             TunnelLog.add("web", "прокси не включился: ${it.message ?: it.javaClass.simpleName}")
-            listener.run()
+            onProxyOverrideResult(proxyPort, epoch, applied = false)
+        }
+    }
+
+    /**
+     * Колбэк ProxyController: результат мог прийти уже после clearProxy(),
+     * нового applyProxy() или onDestroy(). Устаревший/мёртвый запрос не должен
+     * оставлять процессный ProxyOverride включённым.
+     */
+    private fun onProxyOverrideResult(proxyPort: Int, epoch: Int, applied: Boolean) {
+        if (epoch != proxyEpoch) {
+            if (!proxyPending && !proxyAppliedGlobal) clearProxyOverrideNow()
+            TunnelLog.add("web", "устаревший applyProxy (epoch=$epoch) проигнорирован")
+            return
+        }
+        proxyPending = false
+        if (!applied) {
+            proxyApplied = false
+            proxyAppliedGlobal = false
+            TunnelLog.add("web", "прокси не включился — грузим без прокси")
+            if (isFinishing || isDestroyed) return
+            loadStart()
+            return
+        }
+        if (isFinishing || isDestroyed) {
+            proxyApplied = false
+            proxyAppliedGlobal = false
+            clearProxyOverrideNow()
+            TunnelLog.add("web", "прокси применён к уничтоженной Activity — снят")
+            return
+        }
+        proxyApplied = true
+        proxyAppliedGlobal = true
+        TunnelLog.add("web", "прокси применён: 127.0.0.1:$proxyPort")
+        val target = pendingJump ?: startUrl
+        pendingJump = null
+        startUrl = target
+        loadStart()
+    }
+
+    private fun clearProxyOverrideNow() {
+        runCatching {
+            ProxyController.getInstance()
+                .clearProxyOverride(mainExecutor, Runnable { })
+        }.onFailure {
+            Log.w(TAG, "clearProxyOverride: ${it.message}")
         }
     }
 
     private fun clearProxy() {
-        if (!proxyApplied) return
+        proxyEpoch++
+        val hadProxy = proxyApplied || proxyPending || proxyAppliedGlobal
         proxyApplied = false
+        proxyPending = false
+        proxyAppliedGlobal = false
+        if (!hadProxy) return
         TunnelLog.add("web", "прокси снят")
-        runCatching {
-            ProxyController.getInstance()
-                .clearProxyOverride(mainExecutor, Runnable { })
-        }
+        clearProxyOverrideNow()
     }
 
     private fun loadStart() {
@@ -803,6 +921,7 @@ class WebShellActivity :
         if (show) {
             progressBar.visibility = View.GONE
             errorPanel.visibility = View.GONE
+            renderLoadingStatus(WebTunnelController.status.value)
         }
     }
 
@@ -1035,20 +1154,47 @@ class WebShellActivity :
             return true
         }
 
-        val intent = if (url.startsWith("intent:", true)) {
+        val fromIntentUri = url.startsWith("intent:", true)
+        val parsed = if (fromIntentUri) {
             runCatching { Intent.parseUri(url, Intent.URI_INTENT_SCHEME) }.getOrNull()
         } else {
             runCatching { Intent(Intent.ACTION_VIEW, Uri.parse(url)) }.getOrNull()
         } ?: return false
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+        val fallbackUrl = if (fromIntentUri) {
+            parsed.getStringExtra("browser_fallback_url")
+        } else {
+            null
+        }
+
+        // intent:-ссылки из страницы — только безопасный неявный BROWSABLE-просмотр:
+        // без явного компонента/пакета/селектора и только разрешённые схемы.
+        val data = parsed.data
+        val scheme = data?.scheme?.lowercase()
+        if (scheme != "http" && scheme != "https" && scheme != "mailto" && scheme != "tel") {
+            Log.w(TAG, "внешняя ссылка отклонена: схема ${scheme ?: "нет"}")
+            TunnelLog.add("web", "внешняя ссылка отклонена: схема ${scheme ?: "нет"}")
+            return true
+        }
+
+        val intent = Intent(Intent.ACTION_VIEW, data).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            component = null
+            selector = null
+            `package` = null
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            if (fromIntentUri) {
+                // Дополнительные extras из intent: не переносим — только просмотр URL.
+                replaceExtras(android.os.Bundle())
+            }
+        }
 
         return try {
             startActivity(intent)
             true
         } catch (e: ActivityNotFoundException) {
-            val fallback = intent.getStringExtra("browser_fallback_url")
-            if (!fallback.isNullOrBlank()) {
-                openExternal(fallback)
+            if (!fallbackUrl.isNullOrBlank()) {
+                openExternal(fallbackUrl)
             } else {
                 toast("Нет приложения для этой ссылки")
                 true
@@ -1345,6 +1491,15 @@ class WebShellActivity :
 
         /** Код запроса POST_NOTIFICATIONS в WebShellActivity. */
         const val REQUEST_NOTIFICATIONS = 2001
+
+        /** Локальные настройки UI оболочки (не путать с WebPrefs стратегии). */
+        const val UI_PREFS = "web_shell_ui"
+        const val KEY_NOTIF_ASKED = "notification_permission_asked"
+
+        // Process-wide состояние ProxyController: доступ только с main-потока.
+        private var proxyEpoch = 0
+        private var proxyPending = false
+        private var proxyAppliedGlobal = false
 
         /** Возврат на страницу при ошибке нативного плеера. */
         const val BG_RESUME_JS =

@@ -11,7 +11,8 @@ try {
     Write-Host '=== copy service binaries ==='
     $repoRoot = Split-Path -Parent $PSScriptRoot
     $src = Join-Path $repoRoot 'src\YtUnblock.Service\bin\Release\net10.0-windows'
-    $dst = 'C:\Program Files\YtUnblock\service'
+    $dst = Join-Path $env:ProgramData 'YtUnblock\service'
+    New-Item -ItemType Directory -Force -Path $dst | Out-Null
     foreach ($f in @('YtUnblock.Service.exe','YtUnblock.Service.dll','YtUnblock.Service.deps.json','YtUnblock.Service.runtimeconfig.json','System.ServiceProcess.ServiceController.dll','System.Diagnostics.EventLog.dll')) {
         Copy-Item -LiteralPath (Join-Path $src $f) -Destination (Join-Path $dst $f) -Force
         Write-Host ('copied ' + $f)

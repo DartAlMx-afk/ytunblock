@@ -111,6 +111,27 @@ public static class WindivertService
                     // ignored
                 }
 
+                try
+                {
+                    process.WaitForExit(2000);
+                }
+                catch
+                {
+                    // ignored
+                }
+
+                // After the kill the pipe readers must finish before we return so
+                // no async read is left running against a disposed process.
+                try
+                {
+                    Task.WhenAll(stdoutTask, stderrTask)
+                        .Wait(TimeSpan.FromSeconds(2));
+                }
+                catch
+                {
+                    // ignored
+                }
+
                 return (-1, "sc.exe timed out after 5 s");
             }
 

@@ -47,15 +47,18 @@ object TunnelLog {
         synchronized(lock) {
             if (buffer.size >= CAPACITY) buffer.removeFirst()
             buffer.addLast(line)
+            // Ревизия растёт в том же порядке, что и записи в буфер.
+            _revision.value = version.incrementAndGet()
         }
-        _revision.value = version.incrementAndGet()
     }
 
     /** Снимок буфера от старых к новым. */
     fun snapshot(): List<String> = synchronized(lock) { buffer.toList() }
 
     fun clear() {
-        synchronized(lock) { buffer.clear() }
-        _revision.value = version.incrementAndGet()
+        synchronized(lock) {
+            buffer.clear()
+            _revision.value = version.incrementAndGet()
+        }
     }
 }

@@ -8,10 +8,23 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import java.io.File
+import java.util.concurrent.Executors
 
 private const val TAG = "JsonStorage"
 
 internal object JsonStorage {
+    /**
+     * Запись JSON — на одном фоновом потоке. Несколько правок подряд
+     * схлопываются в последний снимок (coalescing), поэтому быстрые серии
+     * add/update/remove не пишут диск на каждое изменение, а порядок записи
+     * сохраняется. Чтение всегда идёт из StateFlow репозитория (синхронно).
+     */
+    private val executor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "JsonStorage").apply { isDaemon = true }
+    }
+    private val lock = Any()
+    private val pending = HashMap<String, Pair<File, JSONArray>>()
+
     fun readArray(file: File): JSONArray = try {
         if (file.exists()) JSONArray(file.readText()) else JSONArray()
     } catch (t: Throwable) {
@@ -20,6 +33,31 @@ internal object JsonStorage {
     }
 
     fun writeArray(file: File, array: JSONArray) {
+        val key = file.absolutePath
+        val snapshot = try {
+            JSONArray(array.toString())
+        } catch (t: Throwable) {
+            Log.w(TAG, "Не удалось сериализовать ${file.name}", t)
+            return
+        }
+        val startWorker = synchronized(lock) {
+            val alreadyQueued = pending.containsKey(key)
+            pending[key] = file to snapshot
+            !alreadyQueued
+        }
+        if (startWorker) {
+            executor.execute { drain(key) }
+        }
+    }
+
+    private fun drain(key: String) {
+        while (true) {
+            val next = synchronized(lock) { pending.remove(key) } ?: return
+            writeArraySync(next.first, next.second)
+        }
+    }
+
+    private fun writeArraySync(file: File, array: JSONArray) {
         try {
             file.parentFile?.mkdirs()
             val tmp = File(file.parentFile, file.name + ".tmp")

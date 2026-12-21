@@ -155,7 +155,7 @@ if ($existingSettings) {
         hostList = [string]$existingSettings.hostList
         strategyId = [string]$existingSettings.strategyId
         strategyArgs = [string]$existingSettings.strategyArgs
-        allowedUserSid = $Sid
+        allowedSid = $Sid
         watchdogIntervalSeconds = $watchdog
         maxRestartsPerWindow = $maxRestarts
         restartWindowMinutes = $restartWindow
@@ -204,7 +204,7 @@ else {
         hostList = $hostList
         strategyId = $strategyId
         strategyArgs = $strategyArgs
-        allowedUserSid = $Sid
+        allowedSid = $Sid
         watchdogIntervalSeconds = 3
         maxRestartsPerWindow = 5
         restartWindowMinutes = 5
@@ -214,6 +214,28 @@ else {
 # The service runs as SYSTEM. Never let it execute winws.exe from a user-writable
 # folder: copy the zapret bundle into ProgramData and point service-settings there.
 $RootPrefix = $Root.TrimEnd('\') + '\'
+
+# Reinstalling over an existing service-settings.json keeps its paths, but the
+# installed bundle is still refreshed when the app points at a newer bundle
+# outside ProgramData (the copy block below updates %ProgramData%\YtUnblock\bundle).
+if ($existingSettings -and $app -and -not $ResetSettings) {
+    $appWinws = [string]$app.winwsPath
+    $appWinwsProtected = (-not [string]::IsNullOrWhiteSpace($appWinws)) -and
+        $appWinws.StartsWith($RootPrefix, [StringComparison]::OrdinalIgnoreCase)
+    if (-not [string]::IsNullOrWhiteSpace($appWinws) -and -not $appWinwsProtected -and (Test-Path -LiteralPath $appWinws)) {
+        $settings['winwsPath'] = $appWinws
+        if (-not [string]::IsNullOrWhiteSpace([string]$app.binDir)) {
+            $settings['binDir'] = [string]$app.binDir
+        }
+        else {
+            $settings['binDir'] = Split-Path -Parent $appWinws
+        }
+        if (-not [string]::IsNullOrWhiteSpace([string]$app.hostList)) {
+            $settings['hostList'] = [string]$app.hostList
+        }
+    }
+}
+
 $sourceWinws = [string]$settings['winwsPath']
 $sourceBin = [string]$settings['binDir']
 $sourceHostList = [string]$settings['hostList']

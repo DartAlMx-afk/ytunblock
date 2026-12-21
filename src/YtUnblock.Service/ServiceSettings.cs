@@ -157,15 +157,43 @@ public sealed class ServiceSettingsStore
                 _log.Info("allowedUserSid migrated to allowedSid");
             }
 
+            var hadLegacySid = !string.IsNullOrWhiteSpace(settings.LegacyAllowedUserSid);
             settings.LegacyAllowedUserSid = null;
 
             _log.Info($"Service settings loaded from {_path}");
+            if (hadLegacySid && !string.IsNullOrWhiteSpace(settings.AllowedSid))
+            {
+                // Persist the migrated allowedSid so older files do not lose it on
+                // the next rewrite and the legacy key disappears.
+                Save(settings);
+            }
+
             return settings;
         }
         catch (Exception ex)
         {
             _log.Error($"Failed to load service settings from {_path}, using defaults", ex);
+            TryMoveBrokenFile();
             return ServiceSettings.CreateDefault();
+        }
+    }
+
+    private void TryMoveBrokenFile()
+    {
+        try
+        {
+            if (!File.Exists(_path))
+            {
+                return;
+            }
+
+            var backup = _path + ".bak";
+            File.Move(_path, backup, overwrite: true);
+            _log.Warn($"Broken service-settings.json moved to {backup}");
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"Could not move broken service-settings.json: {ex.Message}");
         }
     }
 
@@ -179,7 +207,9 @@ public sealed class ServiceSettingsStore
                 Directory.CreateDirectory(directory);
             }
 
-            File.WriteAllText(_path, JsonSerializer.Serialize(settings, JsonOptions));
+            var temp = _path + ".tmp";
+            File.WriteAllText(temp, JsonSerializer.Serialize(settings, JsonOptions));
+            File.Move(temp, _path, overwrite: true);
         }
         catch (Exception ex)
         {

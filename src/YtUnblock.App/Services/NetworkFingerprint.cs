@@ -21,7 +21,14 @@ public sealed record NetworkIdentity(string Fingerprint, string Label, string Ga
 /// </summary>
 public static class NetworkFingerprint
 {
+    private const int SsidTimeoutMs = 1500;
+    private const long SsidCacheMs = 2000;
+
     private static readonly Lazy<NetworkIdentity> Cached = new(Build);
+    private static readonly object SsidGate = new();
+    private static string? _ssidCache;
+    private static string _ssidCacheInterface = "";
+    private static long _ssidCacheAt;
 
     public static NetworkIdentity Get() => Cached.Value;
 
@@ -31,11 +38,25 @@ public static class NetworkFingerprint
     /// </summary>
     public static NetworkIdentity GetFresh() => Build();
 
+    /// <summary>Async variant for callers that can await the bounded netsh probe.</summary>
+    public static async Task<NetworkIdentity> GetFreshAsync(CancellationToken ct = default)
+    {
+        var (interfaceName, gateway) = FindDefaultGateway();
+        var mac = ReadGatewayMac(gateway);
+        var ssid = await ReadSsidAsync(interfaceName, ct).ConfigureAwait(false);
+        return Compose(interfaceName, gateway, mac, ssid);
+    }
+
     private static NetworkIdentity Build()
     {
         var (interfaceName, gateway) = FindDefaultGateway();
         var mac = ReadGatewayMac(gateway);
         var ssid = ReadSsid(interfaceName);
+        return Compose(interfaceName, gateway, mac, ssid);
+    }
+
+    private static NetworkIdentity Compose(string interfaceName, string gateway, string mac, string? ssid)
+    {
         var label = !string.IsNullOrWhiteSpace(ssid)
             ? ssid!
             : (!string.IsNullOrWhiteSpace(interfaceName) ? interfaceName : "сеть");
@@ -140,43 +161,146 @@ public static class NetworkFingerprint
     {
         try
         {
-            var psi = new ProcessStartInfo("netsh", "wlan show interfaces")
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
-
-            using var process = Process.Start(psi);
-            if (process is null)
-            {
-                return null;
-            }
-
-            var output = process.StandardOutput.ReadToEnd();
-            if (!process.WaitForExit(3000))
-            {
-                try
-                {
-                    process.Kill(entireProcessTree: true);
-                }
-                catch
-                {
-                    // ignored
-                }
-
-                return null;
-            }
-
-            // "SSID" is not localised; BSSID is deliberately not matched.
-            var match = Regex.Match(output, @"(?im)^\s*SSID\s*:\s*(?<ssid>.+?)\s*$");
-            return match.Success ? match.Groups["ssid"].Value.Trim() : null;
+            return ReadSsidAsync(interfaceName, CancellationToken.None).GetAwaiter().GetResult();
         }
         catch
         {
             return null;
         }
+    }
+
+    private static async Task<string?> ReadSsidAsync(string interfaceName, CancellationToken ct)
+    {
+        var now = Environment.TickCount64;
+        lock (SsidGate)
+        {
+            if (now - _ssidCacheAt < SsidCacheMs
+                && string.Equals(_ssidCacheInterface, interfaceName, StringComparison.Ordinal))
+            {
+                return _ssidCache;
+            }
+        }
+
+        string? result = null;
+        if (HasWirelessAdapter())
+        {
+            try
+            {
+                var psi = new ProcessStartInfo("netsh", "wlan show interfaces")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+
+                using var process = Process.Start(psi);
+                if (process is not null)
+                {
+                    // Drain both pipes concurrently so the timeout below is real:
+                    // ReadToEnd before WaitForExit would block until the child exits.
+                    var stdoutTask = process.StandardOutput.ReadToEndAsync(CancellationToken.None);
+                    var stderrTask = process.StandardError.ReadToEndAsync(CancellationToken.None);
+
+                    using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    timeoutCts.CancelAfter(SsidTimeoutMs);
+
+                    var exited = false;
+                    try
+                    {
+                        await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+                        exited = true;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        try
+                        {
+                            if (!process.HasExited)
+                            {
+                                process.Kill(entireProcessTree: true);
+                            }
+                        }
+                        catch
+                        {
+                            // ignored
+                        }
+
+                        try
+                        {
+                            process.WaitForExit(500);
+                        }
+                        catch
+                        {
+                            // ignored
+                        }
+
+                        try
+                        {
+                            await Task.WhenAll(stdoutTask, stderrTask)
+                                .WaitAsync(TimeSpan.FromMilliseconds(500))
+                                .ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            // ignored
+                        }
+
+                        if (ct.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                    }
+
+                    if (exited)
+                    {
+                        var output = await stdoutTask.ConfigureAwait(false);
+                        _ = await stderrTask.ConfigureAwait(false);
+
+                        // "SSID" is not localised; BSSID is deliberately not matched.
+                        var match = Regex.Match(output, @"(?im)^\s*SSID\s*:\s*(?<ssid>.+?)\s*$");
+                        result = match.Success ? match.Groups["ssid"].Value.Trim() : null;
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                result = null;
+            }
+        }
+
+        lock (SsidGate)
+        {
+            _ssidCache = result;
+            _ssidCacheInterface = interfaceName;
+            _ssidCacheAt = Environment.TickCount64;
+        }
+
+        return result;
+    }
+
+    private static bool HasWirelessAdapter()
+    {
+        try
+        {
+            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (nic.NetworkInterfaceType == NetworkInterfaceType.Wireless80211)
+                {
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+            // Treat a query failure as "unknown", not as no Wi-Fi.
+            return true;
+        }
+
+        return false;
     }
 
     [DllImport("iphlpapi.dll", ExactSpelling = true)]

@@ -4,247 +4,77 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0c0d10">
-<title>YtUnblock для Android — скачать</title>
+<title>YtUnblock — релизы</title>
 <style>
   :root {
     --bg: #0c0d10;
     --card: #15171c;
-    --card-2: #1b1e24;
     --line: #262a31;
     --text: #f2f3f5;
     --muted: #9aa0a6;
-    --red: #ff2d3f;
-    --red-2: #e01e30;
-    --green: #35d07f;
+    --accent: #ff2d3f;
+    --accent-2: #e01e30;
   }
   * { box-sizing: border-box; }
   html, body { margin: 0; padding: 0; }
   body {
+    min-height: 100vh;
+    display: grid;
+    place-items: center;
+    padding: 24px 16px;
     background:
-      radial-gradient(900px 420px at 50% -140px, rgba(255,45,63,.16), transparent 62%),
+      radial-gradient(800px 380px at 50% -120px, rgba(255, 45, 63, .14), transparent 62%),
       var(--bg);
     color: var(--text);
     font: 16px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
     -webkit-font-smoothing: antialiased;
-    min-height: 100vh;
-    padding: max(20px, env(safe-area-inset-top)) 16px max(28px, env(safe-area-inset-bottom));
   }
-  .wrap { max-width: 620px; margin: 0 auto; }
-
-  header { display: flex; align-items: center; gap: 12px; margin: 6px 0 26px; }
-  .logo {
-    width: 42px; height: 42px; border-radius: 12px; flex: 0 0 auto;
-    background: linear-gradient(160deg, #2a2d35, #16181d);
-    border: 1px solid var(--line);
-    display: grid; place-items: center;
-    box-shadow: 0 6px 18px rgba(0,0,0,.35);
-  }
-  .logo svg { display: block; }
-  .brand { font-weight: 650; letter-spacing: .2px; }
-  .brand small { display: block; color: var(--muted); font-weight: 450; font-size: 13px; letter-spacing: 0; }
-
-  h1 {
-    font-size: clamp(28px, 7vw, 40px);
-    line-height: 1.1;
-    letter-spacing: -0.8px;
-    margin: 0 0 10px;
-  }
-  .lead { color: var(--muted); margin: 0 0 24px; font-size: 16px; max-width: 48ch; }
-
-  .card {
-    background: linear-gradient(180deg, var(--card-2), var(--card));
+  main {
+    width: 100%;
+    max-width: 560px;
+    background: linear-gradient(180deg, #1b1e24, var(--card));
     border: 1px solid var(--line);
     border-radius: 20px;
-    padding: 20px;
-    box-shadow: 0 18px 50px rgba(0,0,0,.35);
+    padding: 28px 24px;
+    box-shadow: 0 18px 50px rgba(0, 0, 0, .35);
   }
-
-  .meta { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
-  .chip {
-    font-size: 12.5px; color: var(--muted);
-    background: #101216; border: 1px solid var(--line);
-    padding: 5px 10px; border-radius: 999px; white-space: nowrap;
+  h1 { margin: 0 0 10px; font-size: clamp(26px, 6vw, 34px); line-height: 1.15; letter-spacing: -0.5px; }
+  p { margin: 0 0 14px; color: var(--muted); }
+  ul { margin: 0 0 22px; padding-left: 20px; color: var(--muted); }
+  li { margin: 4px 0; }
+  a.btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 54px;
+    border-radius: 14px;
+    background: linear-gradient(180deg, var(--accent), var(--accent-2));
+    color: #fff;
+    text-decoration: none;
+    font-weight: 650;
+    box-shadow: 0 10px 26px rgba(224, 30, 48, .28);
   }
-  .chip b { color: var(--text); font-weight: 600; }
-
-  .btn {
-    display: flex; align-items: center; justify-content: center; gap: 10px;
-    width: 100%; min-height: 58px;
-    border: 0; border-radius: 14px;
-    background: linear-gradient(180deg, var(--red), var(--red-2));
-    color: #fff; text-decoration: none;
-    font-size: 17px; font-weight: 650; letter-spacing: .1px;
-    box-shadow: 0 10px 26px rgba(224,30,48,.28);
-    transition: transform .12s ease, box-shadow .12s ease, filter .12s ease;
-  }
-  .btn:hover { filter: brightness(1.05); box-shadow: 0 12px 30px rgba(224,30,48,.36); }
-  .btn:active { transform: translateY(1px) scale(.995); }
-  .btn:focus-visible { outline: 2px solid #fff; outline-offset: 3px; }
-  .btn svg { flex: 0 0 auto; }
-  .btn small { font-weight: 500; opacity: .8; font-size: 13px; }
-
-  .sub { margin: 12px 2px 0; color: var(--muted); font-size: 13px; text-align: center; }
-
-  .hash {
-    margin-top: 16px; border-top: 1px solid var(--line); padding-top: 14px;
-  }
-  .hash summary {
-    cursor: pointer; color: var(--muted); font-size: 13px;
-    list-style: none; display: flex; align-items: center; gap: 8px;
-  }
-  .hash summary::-webkit-details-marker { display: none; }
-  .hash summary:focus-visible { outline: 2px solid var(--red); outline-offset: 4px; border-radius: 6px; }
-  .hash code {
-    display: block; margin-top: 10px; padding: 12px;
-    background: #0f1115; border: 1px solid var(--line); border-radius: 10px;
-    font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    color: #cfd3d9; word-break: break-all;
-  }
-  .copy {
-    margin-top: 8px; background: none; border: 1px solid var(--line); color: var(--muted);
-    font-size: 12.5px; padding: 6px 10px; border-radius: 8px; cursor: pointer;
-  }
-  .copy:hover { color: var(--text); border-color: #3a3f48; }
-
-  h2 { font-size: 15px; letter-spacing: .3px; text-transform: uppercase; color: var(--muted); margin: 30px 0 12px; font-weight: 600; }
-
-  ol.steps { list-style: none; counter-reset: s; margin: 0; padding: 0; display: grid; gap: 10px; }
-  ol.steps li {
-    counter-increment: s; display: flex; gap: 12px; align-items: flex-start;
-    background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 13px 15px;
-  }
-  ol.steps li::before {
-    content: counter(s); flex: 0 0 auto;
-    width: 24px; height: 24px; border-radius: 50%;
-    display: grid; place-items: center;
-    background: #2a1216; border: 1px solid #50222a; color: #ff8a95;
-    font-size: 12.5px; font-weight: 700; margin-top: 1px;
-  }
-  ol.steps b { font-weight: 600; }
-
-  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-  .feat { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 13px 15px; }
-  .feat b { display: block; font-size: 14.5px; margin-bottom: 2px; }
-  .feat span { color: var(--muted); font-size: 13px; line-height: 1.45; }
-
-  .note {
-    margin-top: 14px; padding: 12px 14px; border-radius: 12px;
-    background: #12161a; border: 1px solid #233029; color: #b8c6be; font-size: 13.5px;
-  }
-  .note b { color: var(--green); font-weight: 600; }
-
-  footer { margin-top: 34px; color: #6f757c; font-size: 12.5px; line-height: 1.6; text-align: center; }
-  footer code { color: #9aa0a6; }
-
-  @media (min-width: 560px) {
-    .card { padding: 24px; }
-  }
-  @media (max-width: 380px) {
-    .grid { grid-template-columns: 1fr; }
-  }
+  a.btn:hover { filter: brightness(1.06); }
+  .links { margin-top: 18px; display: flex; flex-wrap: wrap; gap: 14px; font-size: 14px; }
+  .links a { color: var(--text); }
+  .note { margin-top: 18px; font-size: 13px; color: var(--muted); }
 </style>
 </head>
 <body>
-<div class="wrap">
-
-  <header>
-    <div class="logo" aria-hidden="true">
-      <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
-        <rect x="1.5" y="4" width="21" height="16" rx="5" stroke="#ff2d3f" stroke-width="1.8"/>
-        <path d="M10 8.6v6.8l5.6-3.4L10 8.6z" fill="#ff2d3f"/>
-      </svg>
-    </div>
-    <div class="brand">YtUnblock<small>Android · без блокировок</small></div>
-  </header>
-
-  <main>
-    <h1>YouTube, который<br>работает как обычно</h1>
-    <p class="lead">Гибридная сборка: сайт для ленты, входа и комментариев, собственный плеер для фона. Обход и DNS уже внутри.</p>
-
-    <section class="card">
-      <div class="meta">
-        <span class="chip">Версия <b>1.0.0 web</b></span>
-        <span class="chip"><b>41,5 МБ</b> · arm64</span>
-        <span class="chip">Android <b>8.0+</b></span>
-      </div>
-
-      <a class="btn" href="YtUnblock-web-1.0.0-r3.apk" download>
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <path d="M12 3v11m0 0 4.2-4.2M12 14 7.8 9.8" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
-          <path d="M4 16.5v1.7c0 1 .8 1.8 1.8 1.8h12.4c1 0 1.8-.8 1.8-1.8v-1.7" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/>
-        </svg>
-        Скачать APK
-      </a>
-      <p class="sub">Скачивание по локальной сети. Откройте эту страницу на телефоне.</p>
-
-      <details class="hash">
-        <summary>
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <path d="M9 12.5 11 14.5 15.5 10" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-            <path d="M12 3 5 6v6c0 4.2 2.9 7.4 7 9 4.1-1.6 7-4.8 7-9V6l-7-3z" stroke="currentColor" stroke-width="1.7"/>
-          </svg>
-          SHA-256 для проверки
-        </summary>
-        <code id="hash">9DA5097AEAD878E7AACE91FA5CAA57899D7EC198C31FAB4B7EA448D97E0CA917</code>
-        <button class="copy" id="copy" type="button">Скопировать хеш</button>
-      </details>
-    </section>
-
-    <h2>Установка</h2>
-    <ol class="steps">
-      <li><span>Нажмите <b>«Скачать APK»</b> и дождитесь окончания загрузки.</span></li>
-      <li><span>Откройте файл. Android спросит разрешение на установку из этого источника — <b>разрешите</b>.</span></li>
-      <li><span>Нажмите <b>«Установить»</b>. Приложение появится с именем <b>YtUnblock Web</b>.</span></li>
-      <li><span>При первом запуске подождите 10–20 секунд: поднимается обход и открывается сайт.</span></li>
-    </ol>
-
-    <h2>Что внутри</h2>
-    <div class="grid">
-      <div class="feat"><b>Фон</b><span>Видео играет при погашенном экране, с уведомлением и паузой.</span></div>
-      <div class="feat"><b>Обход</b><span>ciadpi и собственный DoH. VPN-разрешение не нужно.</span></div>
-      <div class="feat"><b>Загрузки</b><span>Кнопка «↓» на видео и карточках, офлайн-просмотр.</span></div>
-      <div class="feat"><b>Отложенные</b><span>Кнопка «＋» и отдельный список в приложении.</span></div>
-    </div>
-
-    <div class="note">
-      <b>Ставится рядом.</b> Это отдельное приложение, обычный YtUnblock и YouTube не затрагиваются. Обход действует только внутри приложения.
-    </div>
-  </main>
-
-  <footer>
-    Локальная раздача · <code>http://&lt;IP-вашего-ПК&gt;:8080</code> (см. консоль сервера)<br>
-    Сборка от 26.11.2026 · подпись YtUnblock
-  </footer>
-</div>
-
-<script>
-  (function () {
-    var btn = document.getElementById('copy');
-    var code = document.getElementById('hash');
-    if (!btn || !code) return;
-    btn.addEventListener('click', function () {
-      var text = code.textContent.trim();
-      function done() {
-        btn.textContent = 'Скопировано';
-        setTimeout(function () { btn.textContent = 'Скопировать хеш'; }, 1600);
-      }
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).then(done, fallback);
-      } else {
-        fallback();
-      }
-      function fallback() {
-        var ta = document.createElement('textarea');
-        ta.value = text;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        try { document.execCommand('copy'); done(); } catch (e) { btn.textContent = 'Выделите вручную'; }
-        document.body.removeChild(ta);
-      }
-    });
-  })();
-</script>
+<main>
+  <h1>YtUnblock — релизы</h1>
+  <p>Готовые сборки YtUnblock для Windows и Android публикуются на GitHub Releases.</p>
+  <ul>
+    <li>Windows: <code>YtUnblock-Setup.msi</code> — установщик приложения, службы YtUnblockSvc и бандла zapret.</li>
+    <li>Android: <code>YtUnblock-android-&lt;версия&gt;-web.apk</code> — сборка для телефона и Android TV.</li>
+    <li>Контрольные суммы SHA-256 — в <code>SHA256SUMS.txt</code> и в описании релиза.</li>
+  </ul>
+  <a class="btn" href="https://github.com/ytunblock/ytunblock/releases/latest" rel="noopener noreferrer">Открыть GitHub Releases</a>
+  <div class="links">
+    <a href="https://github.com/ytunblock/ytunblock/releases" rel="noopener noreferrer">Все релизы</a>
+    <a href="https://github.com/ytunblock/ytunblock" rel="noopener noreferrer">Исходный код</a>
+  </div>
+  <p class="note">Эта страница — заглушка. Ссылки ведут на GitHub; если репозиторий ещё не опубликован, используйте локальный сервер раздачи APK или сборку из репозитория.</p>
+</main>
 </body>
 </html>

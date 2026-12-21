@@ -12,6 +12,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
+import dgram from 'node:dgram';
 import { pipeline } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
@@ -31,6 +32,12 @@ const DEFAULT_LAN_HOST = '192.168.1.100';
 const DEFAULT_NOTES = 'Обновление YtUnblock для Android.';
 const APK_CONTENT_TYPE = 'application/vnd.android.package-archive';
 const RANGE_UNSATISFIABLE = 'unsatisfiable';
+// A freshly built/copied APK may still be written to disk. Files whose mtime is
+// younger than this are ignored until they are stable.
+export const APK_STABLE_AGE_MS = 2000;
+const MAX_VERSION_CODE = 2100000000;
+// Interface names that usually belong to virtual/tunnel adapters.
+const VIRTUAL_INTERFACE_RE = /(?:virtual|vethernet|hyper-v|wsl|vmware|vmnet|virtualbox|vbox|tailscale|zerotier|wireguard|openvpn|npcap|bluetooth|loopback|pseudo|docker|^br-|^veth|^virbr|^wg\d|^tun\d|^tap\d|^zt|^utun)/i;
 
 const PAGE_CSP = [
   "default-src 'none'",
@@ -152,8 +159,12 @@ export function selectLatestApk(candidates) {
 /**
  * List regular APK files in distDir that match our masks. Symlinks, directories
  * and arbitrary files are ignored. Missing distDir means "no APK built yet".
+ *
+ * Files modified less than minAgeMs ago (or dated in the future) are skipped:
+ * a file that was just created may still be a partially copied APK, and hashing
+ * or serving it would produce a wrong SHA-256/update manifest.
  */
-export async function scanApkCandidates(distDir = DIST_DIR) {
+export async function scanApkCandidates(distDir = DIST_DIR, options = {}) {
   let entries;
   try {
     entries = await fsp.readdir(distDir, { withFileTypes: true });
@@ -161,6 +172,9 @@ export async function scanApkCandidates(distDir = DIST_DIR) {
     if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return [];
     throw error;
   }
+
+  const now = typeof options.now === 'number' ? options.now : Date.now();
+  const minAgeMs = typeof options.minAgeMs === 'number' ? options.minAgeMs : APK_STABLE_AGE_MS;
 
   const candidates = [];
   for (const entry of entries) {
@@ -176,6 +190,7 @@ export async function scanApkCandidates(distDir = DIST_DIR) {
       throw error;
     }
     if (!stat.isFile()) continue;
+    if (now - stat.mtimeMs < minAgeMs) continue;
     candidates.push({
       name: entry.name,
       filePath,
@@ -200,58 +215,80 @@ function hashFileSha256(filePath) {
 
 // ---- Version codes and release notes --------------------------------------
 
+/**
+ * Resolve the Android versionCode from version-codes.json. Unknown versions
+ * return null on purpose: a computed fallback such as 10201 would be far larger
+ * than the real mapped codes (1..6) and would make every installed app see a
+ * permanent "update available". Callers must refuse to offer an update instead.
+ */
 export function resolveVersionCode(versionName, mapping = {}) {
-  const mapped = mapping && typeof mapping === 'object' ? mapping[versionName] : undefined;
-  if (Number.isInteger(mapped) && mapped > 0) return mapped;
-  // Unknown version: derive a positive, monotonic code (1.2.1 -> 10201).
-  // Add the version to version-codes.json to control the exact value.
-  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(String(versionName ?? ''));
-  if (!match) return 0;
-  const code = Number(match[1]) * 10000 + Number(match[2]) * 100 + Number(match[3]);
-  return Number.isSafeInteger(code) && code > 0 ? code : 0;
-}
-
-function isMappedVersionCode(versionName, mapping) {
-  const mapped = mapping && typeof mapping === 'object' ? mapping[versionName] : undefined;
-  return Number.isInteger(mapped) && mapped > 0;
+  if (!mapping || typeof mapping !== 'object') return null;
+  const mapped = mapping[versionName];
+  if (Number.isInteger(mapped) && mapped > 0 && mapped <= MAX_VERSION_CODE) return mapped;
+  return null;
 }
 
 function stripBom(text) {
   return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
 }
 
+function normalizeVersionCodes(parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { mapping: {}, error: 'ожидается объект вида {"1.2.0": 4}' };
+  }
+  const mapping = {};
+  let invalid = 0;
+  for (const [key, value] of Object.entries(parsed)) {
+    if (typeof key === 'string' && key.trim() !== '' && Number.isInteger(value) && value > 0 && value <= MAX_VERSION_CODE) {
+      mapping[key] = value;
+    } else {
+      invalid += 1;
+    }
+  }
+  return {
+    mapping,
+    error: invalid > 0 ? `пропущено некорректных записей: ${invalid}` : null,
+  };
+}
+
 async function readVersionCodes(filePath) {
+  let text;
   try {
-    const parsed = JSON.parse(stripBom(await fsp.readFile(filePath, 'utf8')));
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw new Error('ожидается объект вида {"1.2.0": 4}');
-    }
-    return parsed;
+    text = await fsp.readFile(filePath, 'utf8');
   } catch (error) {
-    if (!error || error.code !== 'ENOENT') {
-      console.warn(`[YtUnblock] version-codes.json не прочитан (${error.message}); используется расчётный versionCode.`);
-    }
-    return {};
+    if (error && error.code === 'ENOENT') return { mapping: {}, error: 'файл не найден' };
+    return { mapping: {}, error: error && error.message ? error.message : String(error) };
+  }
+  try {
+    return normalizeVersionCodes(JSON.parse(stripBom(text)));
+  } catch (error) {
+    return { mapping: {}, error: error && error.message ? error.message : String(error) };
   }
 }
 
 async function readReleaseNotes(filePath, versionName) {
+  let text;
   try {
-    const parsed = JSON.parse(stripBom(await fsp.readFile(filePath, 'utf8')));
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      if (typeof parsed[versionName] === 'string' && parsed[versionName].trim()) {
-        return parsed[versionName].trim();
-      }
-      if (typeof parsed.default === 'string' && parsed.default.trim()) {
-        return parsed.default.trim();
-      }
-    }
+    text = await fsp.readFile(filePath, 'utf8');
   } catch (error) {
-    if (!error || error.code !== 'ENOENT') {
-      console.warn(`[YtUnblock] notes.json не прочитан (${error.message}); используется текст по умолчанию.`);
-    }
+    if (error && error.code === 'ENOENT') return { notes: DEFAULT_NOTES, error: null };
+    return { notes: DEFAULT_NOTES, error: error && error.message ? error.message : String(error) };
   }
-  return DEFAULT_NOTES;
+  try {
+    const parsed = JSON.parse(stripBom(text));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { notes: DEFAULT_NOTES, error: 'ожидается JSON-объект' };
+    }
+    if (typeof parsed[versionName] === 'string' && parsed[versionName].trim()) {
+      return { notes: parsed[versionName].trim(), error: null };
+    }
+    if (typeof parsed.default === 'string' && parsed.default.trim()) {
+      return { notes: parsed.default.trim(), error: null };
+    }
+    return { notes: DEFAULT_NOTES, error: null };
+  } catch (error) {
+    return { notes: DEFAULT_NOTES, error: error && error.message ? error.message : String(error) };
+  }
 }
 
 // ---- HTTP Range support ----------------------------------------------------
@@ -337,7 +374,7 @@ export function renderPage(template, { apk, lanHost, port }) {
     BODY_CLASS: hasApk ? 'has-apk' : 'no-apk',
     STATUS_BADGE: hasApk ? `v${apk.versionName}` : 'APK ещё не собран',
     VERSION_NAME: hasApk ? apk.versionName : '—',
-    VERSION_CODE: hasApk ? String(apk.versionCode) : '—',
+    VERSION_CODE: hasApk ? (apk.versionCode == null ? '—' : String(apk.versionCode)) : '—',
     NOTES: hasApk ? apk.notes : '',
     SIZE_MB: hasApk ? formatSizeMb(apk.size) : '',
     SIZE_BYTES: hasApk ? formatSizeBytes(apk.size) : '',
@@ -411,22 +448,75 @@ export function createApp(options = {}) {
     port: options.port ?? defaultPort,
   };
 
-  // path -> { mtimeMs, size, sha256 }; recomputed only when the file changes.
+  // filePath -> { mtimeMs, size, promise, sha256 }; recomputed only when the
+  // file changes. Concurrent requests share one in-flight hash promise.
   const hashCache = new Map();
-  const warnedUnknownVersions = new Set();
+  const warnedMessages = new Set();
+
+  function warnOnce(key, message) {
+    if (warnedMessages.has(key)) return;
+    warnedMessages.add(key);
+    console.warn(message);
+  }
+
+  async function hashStableFile(candidate) {
+    let lastError = null;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      let before;
+      try {
+        before = await fsp.stat(candidate.filePath);
+      } catch (error) {
+        lastError = error;
+        break;
+      }
+      if (!before.isFile()) {
+        lastError = new Error('not a regular file');
+        break;
+      }
+      const sha256 = await hashFileSha256(candidate.filePath);
+      let after;
+      try {
+        after = await fsp.stat(candidate.filePath);
+      } catch (error) {
+        lastError = error;
+        continue;
+      }
+      if (after.isFile() && after.size === before.size && after.mtimeMs === before.mtimeMs) {
+        return { sha256, mtimeMs: after.mtimeMs, size: after.size };
+      }
+      lastError = new Error('file changed while hashing');
+    }
+    throw lastError || new Error('file did not stay stable while hashing');
+  }
 
   async function getSha256(candidate) {
     const cached = hashCache.get(candidate.filePath);
     if (cached && cached.mtimeMs === candidate.mtimeMs && cached.size === candidate.size) {
-      return cached.sha256;
+      return cached.promise;
     }
-    const sha256 = await hashFileSha256(candidate.filePath);
-    hashCache.set(candidate.filePath, {
+
+    const entry = {
       mtimeMs: candidate.mtimeMs,
       size: candidate.size,
-      sha256,
-    });
-    return sha256;
+      sha256: null,
+      promise: null,
+    };
+    entry.promise = hashStableFile(candidate).then(
+      (result) => {
+        entry.mtimeMs = result.mtimeMs;
+        entry.size = result.size;
+        entry.sha256 = result.sha256;
+        return result.sha256;
+      },
+      (error) => {
+        if (hashCache.get(candidate.filePath) === entry) {
+          hashCache.delete(candidate.filePath);
+        }
+        throw error;
+      },
+    );
+    hashCache.set(candidate.filePath, entry);
+    return entry.promise;
   }
 
   async function findLatestCandidate() {
@@ -437,21 +527,36 @@ export function createApp(options = {}) {
   async function getLatestApk() {
     const candidate = await findLatestCandidate();
     if (!candidate) return null;
-    const mapping = await readVersionCodes(config.versionCodesPath);
-    if (!isMappedVersionCode(candidate.versionName, mapping) && !warnedUnknownVersions.has(candidate.versionName)) {
-      warnedUnknownVersions.add(candidate.versionName);
-      console.warn(
-        `[YtUnblock] Версия ${candidate.versionName} отсутствует в version-codes.json — `
-        + `используется расчётный versionCode ${resolveVersionCode(candidate.versionName, mapping)}.`,
+
+    const { mapping, error: versionCodesError } = await readVersionCodes(config.versionCodesPath);
+    if (versionCodesError) {
+      warnOnce(
+        `version-codes-error:${versionCodesError}`,
+        `[YtUnblock] version-codes.json не прочитан (${versionCodesError}); `
+        + '/update.json не будет предлагать обновление, пока файл не исправлен.',
       );
     }
-    const [notes, sha256] = await Promise.all([
-      readReleaseNotes(config.notesPath, candidate.versionName),
-      getSha256(candidate),
-    ]);
+    const versionCode = resolveVersionCode(candidate.versionName, mapping);
+    if (versionCode == null) {
+      warnOnce(
+        `version-unknown:${candidate.versionName}`,
+        `[YtUnblock] Версия ${candidate.versionName} отсутствует в version-codes.json — `
+        + '/update.json вернёт 503, чтобы не предлагать ложное обновление.',
+      );
+    }
+
+    const { notes, error: notesError } = await readReleaseNotes(config.notesPath, candidate.versionName);
+    if (notesError) {
+      warnOnce(
+        `notes-error:${notesError}`,
+        `[YtUnblock] notes.json не прочитан (${notesError}); используется текст по умолчанию.`,
+      );
+    }
+
+    const sha256 = await getSha256(candidate);
     return {
       ...candidate,
-      versionCode: resolveVersionCode(candidate.versionName, mapping),
+      versionCode,
       notes,
       sha256,
     };
@@ -473,6 +578,15 @@ export function createApp(options = {}) {
     const apk = await getLatestApk();
     if (!apk) {
       sendJson(req, res, 404, { error: 'apk_not_built', message: 'APK ещё не собран' });
+      return;
+    }
+    if (apk.versionCode == null) {
+      // Never invent a versionCode: a computed fallback (e.g. 10201) is larger
+      // than real mapped codes and would loop the in-app updater forever.
+      sendJson(req, res, 503, {
+        error: 'version_code_unavailable',
+        message: 'Версия APK отсутствует в version-codes.json; обновление временно не предлагается.',
+      });
       return;
     }
     sendJson(req, res, 200, {
@@ -638,36 +752,108 @@ export function readPortFromEnv(env = process.env) {
   return raw === undefined || String(raw).trim() === '' ? DEFAULT_PORT : parsePort(raw);
 }
 
+function isTailscaleCgnat(address) {
+  // 100.64.0.0/10: CGNAT range used by Tailscale and some VPN overlays.
+  const parts = address.split('.');
+  if (parts.length !== 4) return false;
+  const first = Number(parts[0]);
+  const second = Number(parts[1]);
+  return first === 100 && second >= 64 && second <= 127;
+}
+
 /**
  * Best-effort detection of this computer's IPv4 address in the local network.
- * Prefers 192.168.x.x, then 10.x.x.x, then 172.16-31.x.x, then any other
- * non-internal IPv4; falls back to DEFAULT_LAN_HOST when nothing is found.
+ * Virtual/tunnel adapters (Hyper-V, WSL, VMware, VirtualBox, Tailscale 100.64/10,
+ * Docker, etc.) are deprioritized; when options.routeAddress is known (the
+ * source address of the default route, see detectRouteAddress) that interface
+ * wins. Among physical adapters prefers 192.168.x.x, then 10.x.x.x, then
+ * 172.16-31.x.x, then any other; falls back to DEFAULT_LAN_HOST.
  */
-export function detectLanHost(interfaces = os.networkInterfaces()) {
-  const all = [];
-  for (const list of Object.values(interfaces || {})) {
+export function detectLanHost(interfaces = os.networkInterfaces(), options = {}) {
+  const routeAddress = typeof options.routeAddress === 'string' ? options.routeAddress.trim() : '';
+  const entries = [];
+  for (const [name, list] of Object.entries(interfaces || {})) {
+    const virtual = VIRTUAL_INTERFACE_RE.test(String(name || ''));
     for (const item of list || []) {
       if (!item || item.internal) continue;
       const family = typeof item.family === 'string' ? item.family : (item.family === 4 ? 'IPv4' : '');
       const address = typeof item.address === 'string' ? item.address : '';
-      if (family !== 'IPv4' || !address || address.startsWith('169.254.')) continue;
-      all.push(address);
+      if (family !== 'IPv4' || !address) continue;
+      if (address.startsWith('169.254.')) continue; // link-local APIPA
+      if (isTailscaleCgnat(address)) continue; // Tailscale / CGNAT
+      if (address.startsWith('198.18.') || address.startsWith('198.19.')) continue; // benchmarking
+      entries.push({ address, virtual });
     }
   }
-  const pick = (predicate) => all.find(predicate);
-  return pick((address) => address.startsWith('192.168.'))
+
+  const physical = entries.filter((entry) => !entry.virtual);
+  const pool = physical.length > 0 ? physical : entries;
+
+  if (routeAddress) {
+    const routed = pool.find((entry) => entry.address === routeAddress);
+    if (routed) return routed.address;
+  }
+
+  const pick = (predicate) => pool.find((entry) => predicate(entry.address));
+  return (pick((address) => address.startsWith('192.168.'))
     || pick((address) => address.startsWith('10.'))
     || pick((address) => {
       const second = Number(address.split('.')[1]);
       return address.startsWith('172.') && second >= 16 && second <= 31;
     })
-    || all[0]
-    || DEFAULT_LAN_HOST;
+    || { address: pool[0] ? pool[0].address : DEFAULT_LAN_HOST }).address;
+}
+
+/**
+ * Find the local IPv4 address that would be used for the default route by
+ * "connecting" a UDP socket to a public address (no packet is sent). Returns
+ * null when there is no default route. Used only to prefer the right adapter
+ * in detectLanHost; failure falls back to the name-based heuristics.
+ */
+export function detectRouteAddress() {
+  return new Promise((resolve) => {
+    let socket = null;
+    let settled = false;
+    let timer = null;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      try { socket?.close(); } catch { /* ignore */ }
+      resolve(value);
+    };
+    try {
+      socket = dgram.createSocket('udp4');
+      socket.once('error', () => finish(null));
+      timer = setTimeout(() => finish(null), 1000);
+      timer.unref?.();
+      socket.connect(53, '8.8.8.8', () => {
+        try {
+          const info = socket.address();
+          const address = info && typeof info.address === 'string' && info.address !== '0.0.0.0'
+            ? info.address
+            : null;
+          finish(address);
+        } catch {
+          finish(null);
+        }
+      });
+    } catch {
+      finish(null);
+    }
+  });
 }
 
 function envLanHost(env = process.env) {
   const value = typeof env.LAN_IP === 'string' ? env.LAN_IP.trim() : '';
   return value || detectLanHost();
+}
+
+async function envLanHostResolved(env = process.env) {
+  const value = typeof env.LAN_IP === 'string' ? env.LAN_IP.trim() : '';
+  if (value) return value;
+  const routeAddress = await detectRouteAddress();
+  return detectLanHost(os.networkInterfaces(), routeAddress ? { routeAddress } : {});
 }
 
 /**
@@ -677,7 +863,7 @@ function envLanHost(env = process.env) {
 export async function startServer(options = {}) {
   const port = options.port ?? readPortFromEnv(process.env);
   const host = options.host ?? process.env.HOST ?? DEFAULT_HOST;
-  const lanHost = options.lanHost ?? envLanHost();
+  const lanHost = options.lanHost ?? await envLanHostResolved();
   let server;
   const handler = createApp({
     ...options,
@@ -702,7 +888,7 @@ export async function startServer(options = {}) {
   return server;
 }
 
-async function printStartupInfo({ port, lanHost }) {
+async function printStartupInfo({ port, lanHost, host = DEFAULT_HOST }) {
   const localUrl = `http://127.0.0.1:${port}/`;
   const lanUrl = `http://${lanHost}:${port}/`;
   console.log('');
@@ -712,6 +898,12 @@ async function printStartupInfo({ port, lanHost }) {
   if (!process.env.LAN_IP || !process.env.LAN_IP.trim()) {
     console.log('               (адрес в локальной сети определён автоматически;');
     console.log('                свой можно задать переменной окружения LAN_IP)');
+  }
+  if (!host || host === '0.0.0.0' || host === '::' || host === '[::]') {
+    console.log('');
+    console.log('  Внимание: сервер слушает все интерфейсы (0.0.0.0), включая общедоступные сети.');
+    console.log('  В брандмауэре Windows разрешите порт только для частной сети или задайте');
+    console.log('  HOST=127.0.0.1, чтобы страница была доступна только с этого ПК.');
   }
   console.log(`  update.json: ${localUrl}update.json`);
   console.log('');
@@ -726,7 +918,10 @@ async function printStartupInfo({ port, lanHost }) {
   if (candidates.length === 0) {
     console.log('APK не найдены. Положите YtUnblock-android-<версия>-web.apk в android\\dist — страница обновится сама.');
   } else {
-    const mapping = await readVersionCodes(VERSION_CODES_PATH);
+    const { mapping, error: versionCodesError } = await readVersionCodes(VERSION_CODES_PATH);
+    if (versionCodesError) {
+      console.warn(`[YtUnblock] version-codes.json не прочитан (${versionCodesError}); /update.json не будет предлагать обновление.`);
+    }
     const latest = selectLatestApk(candidates);
     const activeName = latest ? latest.name : null;
     const webCount = candidates.filter((candidate) => candidate.isWeb).length;
@@ -737,8 +932,9 @@ async function printStartupInfo({ port, lanHost }) {
     for (const candidate of candidates) {
       const code = resolveVersionCode(candidate.versionName, mapping);
       const mark = candidate.name === activeName ? '  ← актуален' : '';
+      const codeText = code == null ? 'versionCode не задан' : `versionCode ${code}`;
       console.log(
-        `  ${candidate.name} — v${candidate.versionName} (versionCode ${code}), `
+        `  ${candidate.name} — v${candidate.versionName} (${codeText}), `
         + `${formatSizeMb(candidate.size)}, ${buildDateRu.format(new Date(candidate.mtimeMs))}${mark}`,
       );
     }
@@ -757,10 +953,11 @@ async function main() {
     return;
   }
 
-  const lanHost = envLanHost();
+  const lanHost = await envLanHostResolved();
+  const host = process.env.HOST ?? DEFAULT_HOST;
   let server;
   try {
-    server = await startServer({ port, lanHost });
+    server = await startServer({ port, lanHost, host });
   } catch (error) {
     if (error && error.code === 'EADDRINUSE') {
       const examplePort = port >= 65535 ? 8080 : port + 1;
@@ -779,7 +976,7 @@ async function main() {
   }
 
   const actualPort = server.address().port;
-  await printStartupInfo({ port: actualPort, lanHost });
+  await printStartupInfo({ port: actualPort, lanHost, host });
 
   let stopping = false;
   const shutdown = () => {

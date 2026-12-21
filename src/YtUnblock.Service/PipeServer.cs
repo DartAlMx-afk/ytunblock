@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.IO.Pipes;
 using System.Security.AccessControl;
 using System.Security.Principal;
@@ -30,15 +31,23 @@ public sealed class PipeResponse
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? StrategyId { get; set; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? StrategyArgs { get; set; }
 }
 
 /// <summary>
-/// Sequential named-pipe server. One JSON line in, one JSON line out.
+/// Concurrent named-pipe server. One JSON line in, one JSON line out; requests are
+/// bounded to 16 KB and handled on separate pipe instances so one slow client
+/// cannot block the others.
 /// The DACL grants access only to SYSTEM, Administrators and the SID that
 /// installed the service; network and anonymous logons are denied.
 /// </summary>
 public sealed class PipeServer : IDisposable
 {
+    private const int MaxPipeInstances = 8;
+    private const int MaxRequestBytes = 16 * 1024;
+    private const int RequestReadTimeoutMs = 10_000;
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -52,8 +61,10 @@ public sealed class PipeServer : IDisposable
     private readonly SecurityIdentifier? _userSid;
     private readonly object _sync = new();
     private readonly CancellationTokenSource _stop = new();
+    private readonly ConcurrentDictionary<NamedPipeServerStream, byte> _clients = new();
 
     private Task? _loop;
+    private CancellationTokenSource? _runCts;
     private NamedPipeServerStream? _current;
     private bool _disposed;
 
@@ -71,8 +82,9 @@ public sealed class PipeServer : IDisposable
             return;
         }
 
-        var linked = CancellationTokenSource.CreateLinkedTokenSource(lifetime, _stop.Token);
-        _loop = Task.Run(() => LoopAsync(linked.Token), CancellationToken.None);
+        _runCts = CancellationTokenSource.CreateLinkedTokenSource(lifetime, _stop.Token);
+        var token = _runCts.Token;
+        _loop = Task.Run(() => LoopAsync(token), CancellationToken.None);
         _log.Info($"IPC pipe server started: {ServicePaths.PipePath}");
     }
 
@@ -96,6 +108,23 @@ public sealed class PipeServer : IDisposable
             catch
             {
                 // ignored
+            }
+
+            _current = null;
+        }
+
+        foreach (var client in _clients.Keys)
+        {
+            if (_clients.TryRemove(client, out _))
+            {
+                try
+                {
+                    client.Dispose();
+                }
+                catch
+                {
+                    // ignored
+                }
             }
         }
 
@@ -123,21 +152,27 @@ public sealed class PipeServer : IDisposable
                 }
 
                 await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
-                await HandleClientAsync(server, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
+                DisposeServer(server);
                 break;
             }
             catch (ObjectDisposedException) when (ct.IsCancellationRequested)
             {
+                DisposeServer(server);
                 break;
             }
             catch (Exception ex)
             {
-                // A bad client must never kill the service.
-                _log.Warn($"IPC iteration failed: {ex.GetType().Name}: {ex.Message}");
+                DisposeServer(server);
+                if (ct.IsCancellationRequested)
+                {
+                    break;
+                }
 
+                // All pipe instances busy or a transient OS error: retry shortly.
+                _log.Warn($"IPC accept failed: {ex.GetType().Name}: {ex.Message}");
                 try
                 {
                     await Task.Delay(200, ct).ConfigureAwait(false);
@@ -146,6 +181,8 @@ public sealed class PipeServer : IDisposable
                 {
                     break;
                 }
+
+                continue;
             }
             finally
             {
@@ -156,12 +193,46 @@ public sealed class PipeServer : IDisposable
                         _current = null;
                     }
                 }
-
-                server?.Dispose();
             }
+
+            var connected = server!;
+            _clients[connected] = 0;
+            _ = Task.Run(
+                async () =>
+                {
+                    try
+                    {
+                        await HandleClientAsync(connected, ct).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        if (_clients.TryRemove(connected, out _))
+                        {
+                            DisposeServer(connected);
+                        }
+                    }
+                },
+                CancellationToken.None);
         }
 
         _log.Info("IPC pipe server stopped");
+    }
+
+    private static void DisposeServer(NamedPipeServerStream? server)
+    {
+        if (server is null)
+        {
+            return;
+        }
+
+        try
+        {
+            server.Dispose();
+        }
+        catch
+        {
+            // ignored
+        }
     }
 
     private NamedPipeServerStream CreateServer()
@@ -200,7 +271,7 @@ public sealed class PipeServer : IDisposable
         return NamedPipeServerStreamAcl.Create(
             ServicePaths.PipeName,
             PipeDirection.InOut,
-            maxNumberOfServerInstances: 1,
+            maxNumberOfServerInstances: MaxPipeInstances,
             PipeTransmissionMode.Byte,
             PipeOptions.Asynchronous,
             inBufferSize: 4096,
@@ -221,19 +292,27 @@ public sealed class PipeServer : IDisposable
                 _log.Info("IPC client connected");
             }
 
-            using var reader = new StreamReader(server, Utf8NoBom, detectEncodingFromByteOrderMarks: false, 4096, leaveOpen: true);
             using var writer = new StreamWriter(server, Utf8NoBom, 4096, leaveOpen: true) { AutoFlush = true, NewLine = "\n" };
 
             using var readTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            readTimeout.CancelAfter(TimeSpan.FromSeconds(10));
+            readTimeout.CancelAfter(TimeSpan.FromMilliseconds(RequestReadTimeoutMs));
 
             string? line;
+            var tooLong = false;
             try
             {
-                line = await reader.ReadLineAsync(readTimeout.Token).ConfigureAwait(false);
+                (tooLong, line) = await ReadLineBoundedAsync(server, MaxRequestBytes, readTimeout.Token)
+                    .ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
+                return;
+            }
+
+            if (tooLong)
+            {
+                await writer.WriteLineAsync(JsonSerializer.Serialize(ErrorResponse("Слишком длинный запрос."), JsonOptions))
+                    .ConfigureAwait(false);
                 return;
             }
 
@@ -242,21 +321,58 @@ public sealed class PipeServer : IDisposable
                 return;
             }
 
-            PipeResponse response;
-            if (line.Length > 16 * 1024)
-            {
-                response = ErrorResponse("Слишком длинный запрос.");
-            }
-            else
-            {
-                response = await ExecuteAsync(line, ct).ConfigureAwait(false);
-            }
-
+            var response = await ExecuteAsync(line, ct).ConfigureAwait(false);
             await writer.WriteLineAsync(JsonSerializer.Serialize(response, JsonOptions)).ConfigureAwait(false);
+        }
+        catch (Exception) when (ct.IsCancellationRequested)
+        {
+            // Server is shutting down and the pipe was disposed.
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _log.Warn($"IPC client handling failed: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Reads one UTF-8 line without letting a client grow memory: at most
+    /// <paramref name="maxBytes"/> bytes are buffered before the request is rejected.
+    /// </summary>
+    private static async Task<(bool TooLong, string? Line)> ReadLineBoundedAsync(
+        Stream stream,
+        int maxBytes,
+        CancellationToken ct)
+    {
+        var buffer = new byte[1024];
+        using var collected = new MemoryStream(256);
+
+        while (true)
+        {
+            var read = await stream.ReadAsync(buffer.AsMemory(), ct).ConfigureAwait(false);
+            if (read <= 0)
+            {
+                if (collected.Length == 0)
+                {
+                    return (false, null);
+                }
+
+                var tail = Encoding.UTF8.GetString(collected.GetBuffer(), 0, (int)collected.Length);
+                return (false, tail.TrimEnd('\r'));
+            }
+
+            var newline = Array.IndexOf(buffer, (byte)'\n', 0, read);
+            var take = newline >= 0 ? newline : read;
+            if (collected.Length + take > maxBytes)
+            {
+                return (true, null);
+            }
+
+            collected.Write(buffer, 0, take);
+            if (newline >= 0)
+            {
+                var line = Encoding.UTF8.GetString(collected.GetBuffer(), 0, (int)collected.Length);
+                return (false, line.TrimEnd('\r'));
+            }
         }
     }
 
@@ -324,7 +440,8 @@ public sealed class PipeServer : IDisposable
         State = snapshot.StateText,
         Pid = snapshot.Pid > 0 ? snapshot.Pid : null,
         Message = message,
-        StrategyId = string.IsNullOrWhiteSpace(snapshot.StrategyId) ? null : snapshot.StrategyId
+        StrategyId = string.IsNullOrWhiteSpace(snapshot.StrategyId) ? null : snapshot.StrategyId,
+        StrategyArgs = string.IsNullOrWhiteSpace(snapshot.StrategyArgs) ? null : snapshot.StrategyArgs
     };
 
     private PipeResponse ErrorResponse(string message)
@@ -336,7 +453,8 @@ public sealed class PipeServer : IDisposable
             State = snapshot.StateText,
             Pid = snapshot.Pid > 0 ? snapshot.Pid : null,
             Message = message,
-            StrategyId = string.IsNullOrWhiteSpace(snapshot.StrategyId) ? null : snapshot.StrategyId
+            StrategyId = string.IsNullOrWhiteSpace(snapshot.StrategyId) ? null : snapshot.StrategyId,
+            StrategyArgs = string.IsNullOrWhiteSpace(snapshot.StrategyArgs) ? null : snapshot.StrategyArgs
         };
     }
 
@@ -382,5 +500,7 @@ public sealed class PipeServer : IDisposable
         _disposed = true;
         Stop();
         _stop.Dispose();
+        _runCts?.Dispose();
+        _runCts = null;
     }
 }

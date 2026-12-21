@@ -12,7 +12,12 @@ public enum BypassState
     Conflict
 }
 
-public readonly record struct BypassSnapshot(BypassState State, int Pid, string Message, string StrategyId)
+public readonly record struct BypassSnapshot(
+    BypassState State,
+    int Pid,
+    string Message,
+    string StrategyId,
+    string StrategyArgs = "")
 {
     public string StateText => State.ToString().ToLowerInvariant();
 }
@@ -42,6 +47,8 @@ public sealed class BypassHost : IDisposable
     private CancellationTokenSource? _startCts;
     private List<string>? _runArgs;
     private string _runStrategyId = "";
+    private string _runStrategyArgs = "";
+    private long _generation;
     private bool _watchdogPaused;
     private Task? _watchdog;
     private bool _disposed;
@@ -56,7 +63,46 @@ public sealed class BypassHost : IDisposable
     {
         lock (_sync)
         {
-            return new BypassSnapshot(_state, _pid, _message, _runStrategyId);
+            return new BypassSnapshot(_state, _pid, _message, _runStrategyId, _runStrategyArgs);
+        }
+    }
+
+    /// <summary>Invalidates every in-flight start/watchdog transition.</summary>
+    private long NextGeneration()
+    {
+        lock (_sync)
+        {
+            return ++_generation;
+        }
+    }
+
+    private bool IsGenerationCurrent(long generation)
+    {
+        lock (_sync)
+        {
+            return _generation == generation;
+        }
+    }
+
+    /// <summary>Updates state only if no newer start/stop/watchdog transition superseded it.</summary>
+    private void SetStateIfCurrent(long generation, BypassState state, string message)
+    {
+        var changed = false;
+        lock (_sync)
+        {
+            if (_generation != generation)
+            {
+                return;
+            }
+
+            changed = _state != state || _message != message;
+            _state = state;
+            _message = message;
+        }
+
+        if (changed)
+        {
+            _log.Info($"State -> {state.ToString().ToLowerInvariant()}: {message}");
         }
     }
 
@@ -116,21 +162,11 @@ public sealed class BypassHost : IDisposable
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var current = Snapshot();
-            if (current.State == BypassState.Running && IsAlive(GetProcess()))
-            {
-                return current;
-            }
-
-            if (current.State == BypassState.Starting)
-            {
-                return current;
-            }
-
             var settingsError = _settings.Validate();
             if (!string.IsNullOrEmpty(settingsError))
             {
-                SetState(BypassState.Error, settingsError);
+                var errorGeneration = NextGeneration();
+                SetStateIfCurrent(errorGeneration, BypassState.Error, settingsError);
                 return Snapshot();
             }
 
@@ -144,22 +180,69 @@ public sealed class BypassHost : IDisposable
             catch (Exception ex)
             {
                 _log.Error("Failed to build winws arguments", ex);
-                SetState(BypassState.Error, ex.Message);
+                var errorGeneration = NextGeneration();
+                SetStateIfCurrent(errorGeneration, BypassState.Error, ex.Message);
                 return Snapshot();
             }
 
-            _runArgs = tokens;
-            _runStrategyId = selectedId;
+            var current = Snapshot();
+            var process = GetProcess();
+            var isAlive = IsAlive(process);
+            var sameRequest = false;
+            lock (_sync)
+            {
+                sameRequest = string.Equals(_runStrategyId, selectedId, StringComparison.OrdinalIgnoreCase)
+                    && _runArgs is not null
+                    && _runArgs.SequenceEqual(tokens, StringComparer.Ordinal);
+            }
+
+            if (isAlive
+                && sameRequest
+                && current.State is BypassState.Running or BypassState.Starting)
+            {
+                return current;
+            }
+
+            // A new request supersedes an in-flight start and replaces a running
+            // process when the strategy id or the argument line differs.
+            try
+            {
+                _startCts?.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // ignored
+            }
+
+            if (process is not null)
+            {
+                if (isAlive)
+                {
+                    _log.Info($"winws: restarting for strategy {selectedId}");
+                }
+
+                StopProcess(process);
+            }
+
             _watchdogPaused = false;
             _restartTimes.Clear();
 
-            _startCts?.Cancel();
+            var generation = NextGeneration();
+            lock (_sync)
+            {
+                _runArgs = tokens;
+                _runStrategyId = selectedId;
+                _runStrategyArgs = string.IsNullOrWhiteSpace(strategyArgs) ? _settings.StrategyArgs : strategyArgs;
+            }
+
             _startCts?.Dispose();
             _startCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
             var token = _startCts.Token;
 
-            SetState(BypassState.Starting, "Запуск обхода...");
-            _ = Task.Run(() => RunStartAsync(tokens, selectedId, isRestart: false, token), CancellationToken.None);
+            SetStateIfCurrent(generation, BypassState.Starting, "Запуск обхода...");
+            _ = Task.Run(
+                () => RunStartAsync(tokens, selectedId, isRestart: false, generation, token),
+                CancellationToken.None);
 
             return Snapshot();
         }
@@ -183,13 +266,14 @@ public sealed class BypassHost : IDisposable
                 // ignored
             }
 
+            var generation = NextGeneration();
             var process = GetProcess();
             if (process is not null)
             {
                 StopProcess(process);
             }
 
-            SetState(BypassState.Stopped, "Обход выключен");
+            SetStateIfCurrent(generation, BypassState.Stopped, "Обход выключен");
             _log.Info("winws stopped by request");
             return Snapshot();
         }
@@ -269,12 +353,13 @@ public sealed class BypassHost : IDisposable
             }
 
             ClearProcess(process);
+            var generation = NextGeneration();
             var hint = LastStderrHint();
             _log.Warn($"winws PID {pid} exited unexpectedly (exit code {exitCode}). {hint}");
 
             if (_watchdogPaused)
             {
-                SetState(BypassState.Error, "Автоперезапуск приостановлен. Нажмите «Попробовать снова», чтобы запустить обход ещё раз.");
+                SetStateIfCurrent(generation, BypassState.Error, "Автоперезапуск приостановлен. Нажмите «Попробовать снова», чтобы запустить обход ещё раз.");
                 return;
             }
 
@@ -288,28 +373,44 @@ public sealed class BypassHost : IDisposable
                     $"winws падает повторно ({_restartTimes.Count} перезапусков за {window} мин). " +
                     "Автоперезапуск приостановлен.";
                 _log.Error(message);
-                SetState(BypassState.Error, message);
+                SetStateIfCurrent(generation, BypassState.Error, message);
                 return;
             }
 
-            if (_runArgs is null)
+            List<string>? args;
+            string strategyId;
+            lock (_sync)
             {
-                SetState(BypassState.Error, "Нет сохранённых аргументов для перезапуска.");
+                args = _runArgs is null ? null : new List<string>(_runArgs);
+                strategyId = _runStrategyId;
+            }
+
+            if (args is null)
+            {
+                SetStateIfCurrent(generation, BypassState.Error, "Нет сохранённых аргументов для перезапуска.");
                 return;
             }
 
             _restartTimes.Enqueue(DateTime.UtcNow);
 
-            _startCts?.Cancel();
+            try
+            {
+                _startCts?.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // ignored
+            }
+
             _startCts?.Dispose();
             _startCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
             var token = _startCts.Token;
-            var args = _runArgs;
-            var strategyId = _runStrategyId;
 
-            SetState(BypassState.Starting, $"Перезапуск winws ({_restartTimes.Count}/{max})...");
+            SetStateIfCurrent(generation, BypassState.Starting, $"Перезапуск winws ({_restartTimes.Count}/{max})...");
             _log.Info($"Watchdog restart {_restartTimes.Count}/{max} scheduled for strategy {strategyId}");
-            _ = Task.Run(() => RunStartAsync(args, strategyId, isRestart: true, token), CancellationToken.None);
+            _ = Task.Run(
+                () => RunStartAsync(args, strategyId, isRestart: true, generation, token),
+                CancellationToken.None);
         }
         finally
         {
@@ -322,11 +423,12 @@ public sealed class BypassHost : IDisposable
         IReadOnlyList<string> tokens,
         string strategyId,
         bool isRestart,
+        long generation,
         CancellationToken ct)
     {
         try
         {
-            if (ct.IsCancellationRequested)
+            if (ct.IsCancellationRequested || !IsGenerationCurrent(generation))
             {
                 return;
             }
@@ -340,7 +442,7 @@ public sealed class BypassHost : IDisposable
                     foreignProcess.Dispose();
                 }
 
-                if (ct.IsCancellationRequested)
+                if (ct.IsCancellationRequested || !IsGenerationCurrent(generation))
                 {
                     return;
                 }
@@ -348,13 +450,13 @@ public sealed class BypassHost : IDisposable
                 const string message =
                     "Обнаружен чужой процесс winws/goodbyedpi. Остановите его вручную — служба не трогает чужие процессы.";
                 _log.Warn($"Start blocked by foreign process: {names}");
-                SetState(BypassState.Conflict, message);
+                SetStateIfCurrent(generation, BypassState.Conflict, message);
                 return;
             }
 
             lock (_sync)
             {
-                if (_state != BypassState.Starting)
+                if (_generation != generation || _state != BypassState.Starting)
                 {
                     return;
                 }
@@ -377,10 +479,10 @@ public sealed class BypassHost : IDisposable
             var dryRun = await RunDryRunAsync(tokens, ct).ConfigureAwait(false);
             if (!dryRun.Ok)
             {
-                if (!ct.IsCancellationRequested)
+                if (!ct.IsCancellationRequested && IsGenerationCurrent(generation))
                 {
                     _log.Error($"winws dry-run failed: {dryRun.Message}");
-                    SetState(BypassState.Error, dryRun.Message);
+                    SetStateIfCurrent(generation, BypassState.Error, dryRun.Message);
                 }
 
                 return;
@@ -388,7 +490,7 @@ public sealed class BypassHost : IDisposable
 
             _log.Info($"winws dry-run OK: {dryRun.Message}");
 
-            if (ct.IsCancellationRequested)
+            if (ct.IsCancellationRequested || !IsGenerationCurrent(generation))
             {
                 return;
             }
@@ -404,7 +506,7 @@ public sealed class BypassHost : IDisposable
 
                 lock (_sync)
                 {
-                    if (_state != BypassState.Starting)
+                    if (_generation != generation || _state != BypassState.Starting)
                     {
                         return;
                     }
@@ -415,7 +517,7 @@ public sealed class BypassHost : IDisposable
                 if (!TryStartProcess(tokens, out process, out var error))
                 {
                     _log.Error($"winws start failed: {error}");
-                    SetState(BypassState.Error, error);
+                    SetStateIfCurrent(generation, BypassState.Error, error);
                     return;
                 }
 
@@ -436,7 +538,7 @@ public sealed class BypassHost : IDisposable
             // Same 2 s liveness check the app used to do locally.
             await Task.Delay(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
 
-            if (ct.IsCancellationRequested)
+            if (ct.IsCancellationRequested || !IsGenerationCurrent(generation))
             {
                 return;
             }
@@ -459,26 +561,47 @@ public sealed class BypassHost : IDisposable
             if (exited)
             {
                 var hint = LastStderrHint();
-                ClearProcess(process);
+                var owned = false;
+                lock (_sync)
+                {
+                    if (_generation == generation && ReferenceEquals(_process, process))
+                    {
+                        _process = null;
+                        _pid = 0;
+                        owned = true;
+                    }
+                }
+
+                if (!owned)
+                {
+                    // A newer start/stop/watchdog transition already took ownership.
+                    return;
+                }
+
                 process.Dispose();
                 var suffix = string.IsNullOrWhiteSpace(hint) ? "" : $" Причина: {hint}";
                 var message = $"winws завершился сразу после старта (exit code {exitCode}).{suffix}";
                 _log.Error(message);
-                SetState(BypassState.Error, message);
+                SetStateIfCurrent(generation, BypassState.Error, message);
                 return;
             }
 
+            var becameRunning = false;
             lock (_sync)
             {
-                if (ReferenceEquals(_process, process))
+                if (_generation == generation && ReferenceEquals(_process, process))
                 {
                     _state = BypassState.Running;
                     _pid = process.Id;
                     _message = $"PID {process.Id}";
+                    becameRunning = true;
                 }
             }
 
-            _log.Info($"winws running, PID {process.Id}");
+            if (becameRunning)
+            {
+                _log.Info($"winws running, PID {process.Id}");
+            }
         }
         catch (OperationCanceledException)
         {
@@ -486,10 +609,10 @@ public sealed class BypassHost : IDisposable
         }
         catch (Exception ex)
         {
-            if (!ct.IsCancellationRequested)
+            if (!ct.IsCancellationRequested && IsGenerationCurrent(generation))
             {
                 _log.Error("Unexpected error while starting winws", ex);
-                SetState(BypassState.Error, $"Ошибка запуска winws: {ex.Message}");
+                SetStateIfCurrent(generation, BypassState.Error, $"Ошибка запуска winws: {ex.Message}");
             }
         }
     }
@@ -599,6 +722,19 @@ public sealed class BypassHost : IDisposable
             try
             {
                 process.Kill(entireProcessTree: true);
+            }
+            catch
+            {
+                // ignored
+            }
+
+            // Drain both pipes after the kill so the ReadToEndAsync tasks finish
+            // and never fault unobserved.
+            try
+            {
+                await Task.WhenAll(stdoutTask, stderrTask)
+                    .WaitAsync(TimeSpan.FromSeconds(2))
+                    .ConfigureAwait(false);
             }
             catch
             {
@@ -862,10 +998,30 @@ public sealed class BypassHost : IDisposable
             // ignored
         }
 
-        var process = GetProcess();
-        if (process is not null)
+        NextGeneration();
+
+        // Serialize with a start that may already be inside its gate section so
+        // a process spawned just before shutdown is still stopped.
+        var acquired = false;
+        try
         {
-            StopProcess(process);
+            acquired = _gate.Wait(TimeSpan.FromSeconds(3));
+            var process = GetProcess();
+            if (process is not null)
+            {
+                StopProcess(process);
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"Failed to stop winws during dispose: {ex.GetType().Name}: {ex.Message}");
+        }
+        finally
+        {
+            if (acquired)
+            {
+                _gate.Release();
+            }
         }
     }
 }

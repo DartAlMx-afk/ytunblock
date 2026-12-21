@@ -147,7 +147,7 @@ public class IpPinService
         (List<string> Addresses, string Source, string? Warning) resolved;
         if (preferDoh)
         {
-            resolved = await ResolveAddressesAsync(host, ct).ConfigureAwait(false);
+            resolved = await ResolveAddressesAsync(host, preferDoh: true, ct).ConfigureAwait(false);
         }
         else
         {
@@ -211,12 +211,19 @@ public class IpPinService
 
     private async Task<(List<string> Addresses, string Source, string? Warning)> ResolveAddressesAsync(
         string host,
+        bool preferDoh,
         CancellationToken ct)
     {
-        var (addresses, warning) = await ResolveDohChainAsync(host, ct).ConfigureAwait(false);
-        if (addresses.Count > 0)
+        string? dohWarning = null;
+        if (preferDoh)
         {
-            return (addresses, "DoH", warning);
+            var (dohAddresses, warning) = await ResolveDohChainAsync(host, ct).ConfigureAwait(false);
+            if (dohAddresses.Count > 0)
+            {
+                return (dohAddresses, "DoH", warning);
+            }
+
+            dohWarning = warning;
         }
 
         List<string> fallback;
@@ -231,12 +238,15 @@ public class IpPinService
         catch (Exception ex)
         {
             _log.Warn($"{host}: system DNS also failed: {ex.GetType().Name}: {ex.Message}");
-            return ([], "system DNS", warning ?? $"{host}: system DNS failed");
+            return (
+                [],
+                "system DNS",
+                dohWarning ?? (preferDoh ? $"{host}: system DNS failed" : "DoH отключён в настройках"));
         }
 
         if (fallback.Count == 0)
         {
-            return (fallback, "system DNS", warning);
+            return (fallback, "system DNS", dohWarning ?? (preferDoh ? null : "DoH отключён в настройках"));
         }
 
         var until = Environment.TickCount64 + UnverifiedMemoryMs;
@@ -245,9 +255,17 @@ public class IpPinService
             _unverified[ip] = until;
         }
 
-        var text = string.IsNullOrWhiteSpace(warning)
+        if (!preferDoh)
+        {
+            _log.Warn(
+                $"{host}: DoH disabled in settings, system DNS fallback " +
+                $"({fallback.Count} unverified address(es))");
+            return (fallback, "system DNS", "DoH отключён в настройках");
+        }
+
+        var text = string.IsNullOrWhiteSpace(dohWarning)
             ? $"{host}: system DNS fallback, {fallback.Count} unverified address(es)"
-            : $"{host}: system DNS fallback after DoH failure ({warning})";
+            : $"{host}: system DNS fallback after DoH failure ({dohWarning})";
         _log.Warn(text + " (addresses marked unverified)");
         return (fallback, "system DNS", text);
     }
@@ -305,7 +323,18 @@ public class IpPinService
     /// Proxy path: A records from DoH (Cloudflare, then Google, then Quad9), then system DNS.
     /// No TCP probing here - the proxy connects and probes in one step from its port range.
     /// </summary>
-    public virtual async Task<IReadOnlyList<string>> ResolveProxyCandidatesAsync(string host, CancellationToken ct)
+    public virtual Task<IReadOnlyList<string>> ResolveProxyCandidatesAsync(string host, CancellationToken ct) =>
+        ResolveProxyCandidatesAsync(host, preferDoh: true, ct);
+
+    /// <summary>
+    /// Same as <see cref="ResolveProxyCandidatesAsync(string, CancellationToken)"/> but
+    /// honours the DoH switch: when <paramref name="preferDoh"/> is false the system
+    /// resolver is used directly (filtered and marked unverified).
+    /// </summary>
+    public virtual async Task<IReadOnlyList<string>> ResolveProxyCandidatesAsync(
+        string host,
+        bool preferDoh,
+        CancellationToken ct)
     {
         if (IPAddress.TryParse(host, out var literal))
         {
@@ -314,7 +343,7 @@ public class IpPinService
                 : [];
         }
 
-        var (addresses, _, _) = await ResolveAddressesAsync(host, ct).ConfigureAwait(false);
+        var (addresses, _, _) = await ResolveAddressesAsync(host, preferDoh, ct).ConfigureAwait(false);
         return addresses;
     }
 
@@ -490,14 +519,19 @@ public class IpPinService
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(timeoutMs);
         var sw = Stopwatch.StartNew();
+        ct.ThrowIfCancellationRequested();
 
         try
         {
             await client.ConnectAsync(IPAddress.Parse(ip), port, timeout.Token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             return (false, false, 0, sw.ElapsedMilliseconds);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (SocketException)
         {
@@ -519,9 +553,13 @@ public class IpPinService
             sw.Stop();
             return (true, ssl.IsAuthenticated, sw.ElapsedMilliseconds, tcpMs);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             return (true, false, 0, tcpMs);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (AuthenticationException)
         {

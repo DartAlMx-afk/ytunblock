@@ -1,0 +1,24 @@
+{
+  "comment": "Expected integrity values for bundled third-party tools. Update this file when a tool is intentionally upgraded. Paths are relative to the repository root.",
+  "ffmpeg": {
+    "path": "tools/ffmpeg.exe",
+    "minBytes": 52428800,
+    "sha256": "3AB4A9C404504EBFF6662D6A48661DB952F88EE7FB7D5949A711CAD7A763B2CF",
+    "versionPrefix": "ffmpeg version 9.1-full_build-www.gyan.dev",
+    "notes": "ffmpeg 9.1-full_build-www.gyan.dev (GPLv3)"
+  },
+  "yt-dlp": {
+    "path": "tools/yt-dlp.exe",
+    "minBytes": 1048576,
+    "sha256": "F5389D3698ECDE4EF06F4E6B1CE0294FE9AC1396228C8990B8D3416D6D177A7D",
+    "productVersion": "2026.10.26",
+    "notes": "yt-dlp 2026.10.26 (Unlicense)"
+  },
+  "webview2": {
+    "path": "installer/prereq/MicrosoftEdgeWebView2RuntimeInstallerX64.exe",
+    "minBytes": 104857600,
+    "sha256": "00E9D4B9A1FC262393234092F4AA5EC565479CAED2801D2DF01634A7429674EB",
+    "productVersion": "1.3.327.23",
+    "notes": "Microsoft Edge WebView2 Evergreen Standalone Installer x64"
+  }
+}

@@ -20,11 +20,15 @@ public sealed class DeferredStore
 
     private readonly AppLogger _log;
     private readonly object _gate = new();
+    private readonly object _writeGate = new();
     private readonly List<DeferredVideo> _items = [];
+    private readonly System.Threading.Timer _saveTimer;
+    private bool _savePending;
 
     public DeferredStore(AppLogger log)
     {
         _log = log;
+        _saveTimer = new System.Threading.Timer(_ => PersistPending(), null, Timeout.Infinite, Timeout.Infinite);
         FilePath = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "YtUnblock",
@@ -127,16 +131,21 @@ public sealed class DeferredStore
     }
 
     /// <summary>
-    /// Stores playback progress. Returns true when the entry was auto-removed for
-    /// reaching 90% of its duration; <paramref name="removed"/> is the snapshot the
-    /// page can offer to restore.
+    /// Stores playback progress. <paramref name="watchedSec"/> must be the time
+    /// actually played (it is accumulated by the page and never derived from the
+    /// seek position); <paramref name="positionSec"/> is only remembered as the
+    /// resume point. <paramref name="ended"/> is set by the page's media "ended"
+    /// event. Returns true when the entry was auto-removed for being watched
+    /// (90% genuinely watched or ended); <paramref name="removed"/> is the
+    /// snapshot the page can offer to restore.
     /// </summary>
     public bool RecordProgress(
         string videoId,
         double positionSec,
         double watchedSec,
         double durationSec,
-        out DeferredVideo? removed)
+        out DeferredVideo? removed,
+        bool ended = false)
     {
         removed = null;
         lock (_gate)
@@ -154,9 +163,21 @@ public sealed class DeferredStore
 
             var position = Math.Max(0, positionSec);
             item.LastPositionSec = position;
-            item.WatchedSec = Math.Max(item.WatchedSec, Math.Max(0, watchedSec));
 
-            if (item.DurationSec > 0 && item.WatchedSec >= item.DurationSec * 0.9)
+            var watched = Math.Max(0, watchedSec);
+            if (item.DurationSec > 0)
+            {
+                watched = Math.Min(watched, item.DurationSec);
+            }
+
+            if (ended && item.DurationSec > 0)
+            {
+                watched = item.DurationSec;
+            }
+
+            item.WatchedSec = Math.Max(item.WatchedSec, watched);
+
+            if (item.DurationSec > 0 && (ended || item.WatchedSec >= item.DurationSec * 0.9))
             {
                 removed = Clone(item);
                 _items.Remove(item);
@@ -165,11 +186,14 @@ public sealed class DeferredStore
                 return true;
             }
 
-            SaveLocked();
+            // Progress ticks arrive every few seconds; debounce disk writes instead
+            // of rewriting deferred.json synchronously on the UI thread each time.
+            ScheduleSaveLocked();
             return false;
         }
     }
 
+    /// <summary>Writes any pending debounced progress immediately (app exit).</summary>
     public void Flush()
     {
         lock (_gate)
@@ -240,24 +264,58 @@ public sealed class DeferredStore
         }
     }
 
-    private void SaveLocked()
+    private void ScheduleSaveLocked()
     {
-        try
+        _savePending = true;
+        _saveTimer.Change(350, Timeout.Infinite);
+    }
+
+    private void PersistPending()
+    {
+        List<DeferredVideo> snapshot;
+        lock (_gate)
         {
-            var directory = Path.GetDirectoryName(FilePath);
-            if (!string.IsNullOrEmpty(directory))
+            if (!_savePending)
             {
-                Directory.CreateDirectory(directory);
+                return;
             }
 
-            var temp = FilePath + ".tmp";
-            var json = JsonSerializer.Serialize(_items, JsonOptions);
-            File.WriteAllText(temp, json);
-            File.Move(temp, FilePath, overwrite: true);
+            _savePending = false;
+            snapshot = _items.Select(Clone).ToList();
         }
-        catch (Exception ex)
+
+        WriteSnapshot(snapshot);
+    }
+
+    /// <summary>Immediate save of the current in-memory list; cancels any pending timer write.</summary>
+    private void SaveLocked()
+    {
+        _savePending = false;
+        _saveTimer.Change(Timeout.Infinite, Timeout.Infinite);
+        WriteSnapshot(_items.Select(Clone).ToList());
+    }
+
+    private void WriteSnapshot(IReadOnlyList<DeferredVideo> items)
+    {
+        lock (_writeGate)
         {
-            _log.Error("Failed to save deferred.json", ex);
+            try
+            {
+                var directory = Path.GetDirectoryName(FilePath);
+                if (!string.IsNullOrEmpty(directory))
+                {
+                    Directory.CreateDirectory(directory);
+                }
+
+                var temp = FilePath + ".tmp";
+                var json = JsonSerializer.Serialize(items, JsonOptions);
+                File.WriteAllText(temp, json);
+                File.Move(temp, FilePath, overwrite: true);
+            }
+            catch (Exception ex)
+            {
+                _log.Error("Failed to save deferred.json", ex);
+            }
         }
     }
 

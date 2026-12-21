@@ -69,7 +69,27 @@ public sealed class SettingsStore
         catch (Exception ex)
         {
             _log.Error("Failed to load settings, using defaults", ex);
+            TryMoveBrokenFile();
             return AppSettings.CreateDefault();
+        }
+    }
+
+    private void TryMoveBrokenFile()
+    {
+        try
+        {
+            if (!File.Exists(SettingsPath))
+            {
+                return;
+            }
+
+            var backup = SettingsPath + ".bak";
+            File.Move(SettingsPath, backup, overwrite: true);
+            _log.Warn($"Broken settings.json moved to {backup}");
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"Could not move broken settings.json: {ex.Message}");
         }
     }
 
@@ -172,7 +192,9 @@ public sealed class SettingsStore
         {
             Directory.CreateDirectory(Path.GetDirectoryName(SettingsPath)!);
             var json = JsonSerializer.Serialize(settings, JsonOptions);
-            File.WriteAllText(SettingsPath, json);
+            var temp = SettingsPath + ".tmp";
+            File.WriteAllText(temp, json);
+            File.Move(temp, SettingsPath, overwrite: true);
             _log.Info($"Settings saved to {SettingsPath}");
         }
         catch (Exception ex)

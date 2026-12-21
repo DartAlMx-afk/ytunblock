@@ -112,9 +112,12 @@ public sealed class AppSettings
     [JsonPropertyName("autoDownloadMaxMB")]
     public int AutoDownloadMaxMB { get; set; } = 500;
 
-    /// <summary>Delete local files of a video once it is watched to 90%.</summary>
+    /// <summary>
+    /// Ask to delete local files of a video once it is watched to 90%. Off by
+    /// default: local media is kept unless the user opts in (and confirms).
+    /// </summary>
     [JsonPropertyName("deleteWatchedDownloads")]
-    public bool DeleteWatchedDownloads { get; set; } = true;
+    public bool DeleteWatchedDownloads { get; set; }
 
     public AppSettings Clone() => (AppSettings)MemberwiseClone();
 

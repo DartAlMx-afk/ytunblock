@@ -40,7 +40,7 @@ IP-адреса YouTube проверяются TCP + TLS и закрепляют
   плейлисты) и пункты в меню «⋮»;
 - панель настроек, встроенная в меню youtube.com;
 - сохранение настроек в `%LOCALAPPDATA%\YtUnblock\settings.json`;
-- самодостаточный MSI 1.2.1: приложение и служба self-contained (нужный .NET 10
+- самодостаточный MSI 1.2.2: приложение и служба self-contained (нужный .NET 10
   внутри пакета), `ffmpeg.exe`, `yt-dlp.exe`, бандл zapret и WebView2 Evergreen
   Standalone Installer x64 входят в установщик; WebView2 Runtime ставится
   автоматически, если его нет в системе.
@@ -89,7 +89,7 @@ Chromium удалена — в прокси-режиме имена резолв
    `yt-dlp -f b[height<=720] --max-filesize 3M` через тот же прокси с лимитом 3 с
    (BUG-16). Если оба способа не дали результат, `videoSpeed` в профиле
    записывается как `null`, а порядок задают число успехов и каталог.
-4. Победитель оставляется запущенным. В 1.2.1 локальный прокси сбрасывает
+4. Победитель оставляется запущенным. В 1.2.2 локальный прокси сбрасывает
    cooldown эндпоинтов между стратегиями, чтобы остывшие после прошлой стратегии
    узлы проверялись заново. Профиль
    `%LOCALAPPDATA%\YtUnblock\profiles\<fingerprint>.json` хранит итоговую строку
@@ -153,7 +153,7 @@ Chromium удалена — в прокси-режиме имена резолв
 
 ## Установка
 
-Один файл: `installer\dist\YtUnblock-Setup.msi` (per-machine, x64, версия 1.2.1,
+Один файл: `installer\dist\YtUnblock-Setup.msi` (per-machine, x64, версия 1.2.2,
 около 456 МБ — внутри self-contained .NET 10, `ffmpeg.exe`, `yt-dlp.exe`,
 WebView2 Standalone Installer и бандл zapret).
 
@@ -231,12 +231,12 @@ msiexec /x "installer\dist\YtUnblock-Setup.msi" /qn REMOVEUSERDATA=1
 5. `%LOCALAPPDATA%\YtUnblock` не затрагивается, ярлыки пересоздаются по выбранным
    компонентам.
 
-Версия 1.2.1 обновляет установленные 1.0.0–1.2.0 (таблица `Upgrade`:
-`VersionMax=1.2.1` для старых версий) и блокирует даунгрейд
-(`DowngradeErrorMessage`). Основное изменение 1.2.1 — исправление автоподбора:
+Версия 1.2.2 обновляет установленные 1.0.0–1.2.0 (таблица `Upgrade`:
+`VersionMax=1.2.2` для старых версий) и блокирует даунгрейд
+(`DowngradeErrorMessage`). Основное изменение 1.2.2 — глобальный багфикс Windows и Android (стабильность, энергопотребление, безопасность, прокси/служба, загрузки); в 1.2.1 было исправление автоподбора:
 локальный прокси сбрасывает cooldown эндпоинтов между стратегиями.
-`ProductCode` фиксируется в `YtUnblock.wxs` и должен
-быть **новым для каждой версии** (1.2.1 — `{5FEF9ADB-FC20-4C9E-AA9C-4F40E8D2A104}`,
+`ProductCode` для 1.2.2 — `{675AC4B2-D033-508C-8C69-0FDEFE1E58FE}`; он фиксируется в `YtUnblock.wxs` и должен
+быть **новым для каждой версии** (1.2.2 — `{675AC4B2-D033-508C-8C69-0FDEFE1E58FE}`,
 1.2.0 — `{30840201-2F40-4D70-AA92-F38C48E9CC5D}`,
 1.1.2 — `{CE104D94-3A62-4982-87F5-8ECF9E2ECA9C}`, 1.1.1 —
 `{031A9E52-EACB-4FF1-AF49-305CB5A1CCDD}`); `UpgradeCode`
@@ -275,7 +275,7 @@ wix extension add -g WixToolset.Util.wixext/5.0.2
 .\installer\build.ps1
 ```
 
-Скрипт (по умолчанию `-Version 1.2.1`, ProductCode — в `YtUnblock.wxs`)
+Скрипт (по умолчанию `-Version 1.2.2`, ProductCode — в `YtUnblock.wxs`)
 собирает самодостаточный пакет:
 
 - `dotnet publish -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false`
@@ -298,12 +298,12 @@ wix extension add -g WixToolset.Util.wixext/5.0.2
 .\installer\verify.ps1
 ```
 
-Скрипт сверяет идентификатор пакета (ProductCode 1.2.1, UpgradeCode, диапазон
+Скрипт сверяет идентификатор пакета (ProductCode 1.2.2, UpgradeCode, диапазон
 Upgrade), отличие ProductCode от 1.2.0/1.1.2/1.1.1, отсутствие .NET/WebView2
 launch conditions и `DetectDotNetDesktop10`,
 наличие `EnsureWebView2` (deferred, elevated, после `InstallFiles`) и файлов в
 File table, затем делает административную установку `msiexec /a` во временную
-папку и проверяет версии 1.2.1, `ffmpeg.exe`, WebView2 installer, self-contained
+папку и проверяет версии 1.2.2, `ffmpeg.exe`, WebView2 installer, self-contained
 рантайм и хеши.
 
 ## Данные приложения
@@ -321,7 +321,7 @@ File table, затем делает административную устан�
 
 ## Зависимости и лицензии
 
-В установщик 1.2.1 входят сторонние компоненты; бинарники для сборки лежат в
+В установщик 1.2.2 входят сторонние компоненты (тексты лицензий — `LICENSE` и `THIRD_PARTY_NOTICES.txt` в корне и в `[INSTALLDIR]\licenses`); бинарники для сборки лежат в
 `tools\` (`yt-dlp.exe`, `ffmpeg.exe`), `installer\prereq\`
 (`MicrosoftEdgeWebView2RuntimeInstallerX64.exe`) и `installer\payload\bundle`
 (бандл zapret). В git-репозиторий эти бинарники не входят (см. «Публикация и
@@ -340,6 +340,8 @@ File table, затем делает административную устан�
 
 Бинарники принадлежат их авторам и распространяются на условиях их лицензий.
 Служба только запускает `winws` с аргументами выбранной стратегии.
+
+Полные тексты лицензий проекта и сторонних компонентов: `LICENSE` (MIT) и `THIRD_PARTY_NOTICES.txt` (в репозитории, в MSI и в APK).
 
 ## Дисклеймер
 
@@ -372,13 +374,13 @@ installer/                       исходники установщика
   ca/close-app.ps1               мягкое закрытие приложения
   prereq/                        WebView2 Evergreen Standalone Installer x64 (в git не входит)
   payload/                       staging-папка сборки (создаётся build.ps1; в git не входит)
-  dist/YtUnblock-Setup.msi       готовый установщик 1.2.1 (в git не входит; лежит в GitHub Releases)
+  dist/YtUnblock-Setup.msi       готовый установщик 1.2.2 (в git не входит; лежит в GitHub Releases)
 docs/                            планы, идеи, исследования, скриншоты
 scripts/publish-github.ps1       публикация репозитория и релиза на GitHub (gh CLI)
 tools/screenshot.ps1             снимок окна для проверки интерфейса
 tools/yt-dlp.exe                 загрузчик видео (в git не входит; входит в MSI, для сборки положите сюда)
 tools/ffmpeg.exe                 склейка видео и звука (в git не входит; входит в MSI, для сборки положите сюда)
-android/                         Android-версия 1.2.1 (web-оболочка), см. android/README.md
+android/                         Android-версия 1.2.2 (web-оболочка), см. android/README.md
 ```
 
 ## Логи
@@ -396,8 +398,8 @@ android/                         Android-версия 1.2.1 (web-оболочк�
 - [docs/ROADMAP.md](docs/ROADMAP.md) — порядок работ по блокам и проверки.
 - [docs/IDEAS.md](docs/IDEAS.md) — бэклог.
 - [docs/research/android-m1.md](docs/research/android-m1.md) — исследование Android-версии.
-- [docs/RELEASE_1.2.1.md](docs/RELEASE_1.2.1.md) — описание релиза 1.2.1 и контрольные суммы ассетов.
-- [android/README.md](android/README.md) — Android-версия 1.2.1 (web-оболочка), сборка и установка.
+- [docs/RELEASE_1.2.2.md](docs/RELEASE_1.2.2.md) — описание релиза 1.2.2 и контрольные суммы ассетов.
+- [android/README.md](android/README.md) — Android-версия 1.2.2 (web-оболочка), сборка и установка.
 
 ## Публикация и релизы (GitHub)
 
@@ -407,8 +409,8 @@ android/                         Android-версия 1.2.1 (web-оболочк�
 
 | Ассет релиза | Размер | Откуда берётся |
 |---|---:|---|
-| `YtUnblock-Setup.msi` | 456,06 МБ (478 211 968 байт) | `installer\build.ps1` → `installer\dist\YtUnblock-Setup.msi` |
-| `YtUnblock-android-1.2.1-web.apk` | 68,72 МБ (72 060 829 байт) | `android\YtUnblock\gradlew.bat :app:assembleWebRelease` → `android\dist\` |
+| `YtUnblock-Setup.msi` | 456,0 МБ (478 170 869 байт) | `installer\build.ps1` → `installer\dist\YtUnblock-Setup.msi` |
+| `YtUnblock-android-1.2.2-web.apk` | 68,75 МБ (72 091 889 байт) | `android\YtUnblock\gradlew.bat :app:assembleWebRelease` → `android\dist\` |
 | `SHA256SUMS.txt` | — | генерируется `scripts\publish-github.ps1` |
 
 Публикация (после входа в GitHub CLI командой `gh auth login`):
@@ -419,9 +421,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish-github.ps1
 ```
 
 Скрипт создаёт репозиторий (если remote `origin` ещё не настроен), отправляет
-ветку `main`, создаёт GitHub Release с тегом `v1.2.1`, загружает MSI, APK и
+ветку `main`, создаёт GitHub Release с тегом `v1.2.2`, загружает MSI, APK и
 `SHA256SUMS.txt` и печатает ссылку на релиз. Описание релиза —
-`docs/RELEASE_1.2.1.md`. Параметры: `-RepoName`, `-Visibility`, `-Tag`.
+`docs/RELEASE_1.2.2.md`. Параметры: `-RepoName`, `-Visibility`, `-Tag`.
 
 Для сборки установщика вне репозитория (в git не входят): `tools\yt-dlp.exe`,
 `tools\ffmpeg.exe`, `installer\prereq\MicrosoftEdgeWebView2RuntimeInstallerX64.exe`

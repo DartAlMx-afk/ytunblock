@@ -53,8 +53,9 @@ public static class AutotuneVideoProbe
         }
         startInfo.ArgumentList.Add("-f");
         startInfo.ArgumentList.Add("b[height<=720]");
-        startInfo.ArgumentList.Add("--max-filesize");
-        startInfo.ArgumentList.Add("3M");
+        // No --max-filesize here: yt-dlp aborts with "File is larger than
+        // max-filesize" before downloading a single byte, which broke the probe.
+        // The download is bounded by the three-second budget and discarded to NUL.
         startInfo.ArgumentList.Add("--no-playlist");
         startInfo.ArgumentList.Add("--no-part");
         startInfo.ArgumentList.Add("--newline");
@@ -68,10 +69,11 @@ public static class AutotuneVideoProbe
 
         var lines = new List<string>();
         var gate = new object();
+        Process? process = null;
 
         try
         {
-            using var process = new Process { StartInfo = startInfo };
+            process = new Process { StartInfo = startInfo };
             if (!process.Start())
             {
                 return new VideoSpeedResult(false, 0, "не удалось запустить yt-dlp");
@@ -104,18 +106,7 @@ public static class AutotuneVideoProbe
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
                 // The three-second budget expired; the last progress line still
-                // has a usable speed. Kill the child and read what we have.
-                try
-                {
-                    if (!process.HasExited)
-                    {
-                        process.Kill(entireProcessTree: true);
-                    }
-                }
-                catch
-                {
-                    // already gone
-                }
+                // has a usable speed. The child is killed in finally.
             }
 
             try
@@ -144,8 +135,7 @@ public static class AutotuneVideoProbe
             if (speed <= 0)
             {
                 var error = snapshot.FirstOrDefault(line =>
-                    line.Contains("ERROR:", StringComparison.OrdinalIgnoreCase)
-                    || line.Contains("larger than", StringComparison.OrdinalIgnoreCase));
+                    line.Contains("ERROR:", StringComparison.OrdinalIgnoreCase));
                 return new VideoSpeedResult(
                     false,
                     0,
@@ -165,6 +155,26 @@ public static class AutotuneVideoProbe
         {
             log.Info($"Autotune yt-dlp video probe failed: {ex.GetType().Name}");
             return new VideoSpeedResult(false, 0, $"ошибка yt-dlp: {ex.GetType().Name}");
+        }
+        finally
+        {
+            if (process is not null)
+            {
+                try
+                {
+                    if (!process.HasExited)
+                    {
+                        process.Kill(entireProcessTree: true);
+                        process.WaitForExit(1500);
+                    }
+                }
+                catch
+                {
+                    // already gone
+                }
+
+                process.Dispose();
+            }
         }
     }
 

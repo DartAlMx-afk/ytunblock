@@ -3,6 +3,7 @@ package ru.ytunblock.app.ui.web
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.widget.Toast
@@ -12,6 +13,7 @@ import ru.ytunblock.app.MainActivity
 import ru.ytunblock.app.YtApp
 import ru.ytunblock.app.data.Cookies
 import ru.ytunblock.app.data.DeferredItem
+import ru.ytunblock.app.data.DownloadStatus
 import ru.ytunblock.app.download.DownloadService
 import ru.ytunblock.app.util.YouTubeUrl
 import ru.ytunblock.app.web.TunnelLog
@@ -80,7 +82,7 @@ class WebBridge(
             put("version", BuildConfig.VERSION_NAME)
             put("tunnel", WebTunnelController.isRunning())
             put("httpPort", WebTunnelController.httpPort.value)
-            put("signedIn", Cookies.isSignedIn(currentCookies()))
+            put("signedIn", isSignedIn())
             put("mode", "web")
         }.toString()
     } catch (t: Throwable) {
@@ -132,41 +134,66 @@ class WebBridge(
 
                 "defer" -> {
                     val videoId = videoIdOf(payload)
-                    app.deferred.add(
-                        DeferredItem(
-                            id = videoId,
-                            url = payload.optString("url").ifBlank { YouTubeUrl.watchUrl(videoId) },
-                            title = payload.optString("title").ifBlank { "Видео YouTube" },
-                            addedAt = System.currentTimeMillis(),
-                        ),
-                    )
-                    ok()
+                    if (videoId.isBlank()) {
+                        TunnelLog.add("web", "отложить: страница не передала videoId")
+                        fail("не удалось определить видео")
+                    } else {
+                        app.deferred.add(
+                            DeferredItem(
+                                id = videoId,
+                                url = payload.optString("url").ifBlank { YouTubeUrl.watchUrl(videoId) },
+                                title = payload.optString("title").ifBlank { "Видео YouTube" },
+                                addedAt = System.currentTimeMillis(),
+                            ),
+                        )
+                        ok()
+                    }
                 }
 
                 "download" -> {
                     val videoId = videoIdOf(payload)
-                    val url = payload.optString("url").ifBlank { YouTubeUrl.watchUrl(videoId) }
-                    DownloadService.enqueue(
-                        context = context,
-                        url = url,
-                        title = payload.optString("title").takeIf { it.isNotBlank() },
-                        quality = settings().quality,
-                    )
-                    ok()
+                    if (videoId.isBlank()) {
+                        TunnelLog.add("web", "загрузка: страница не передала videoId")
+                        fail("не удалось определить видео")
+                    } else {
+                        val url = payload.optString("url").ifBlank { YouTubeUrl.watchUrl(videoId) }
+                        // Движок yt-dlp в web-сборке инициализируется лениво:
+                        // загрузке он может понадобиться как резервный путь.
+                        app.initEngine()
+                        DownloadService.enqueue(
+                            context = context,
+                            url = url,
+                            title = payload.optString("title").takeIf { it.isNotBlank() },
+                            quality = settings().quality,
+                        )
+                        ok()
+                    }
                 }
 
-                "isDeferred" -> value(app.deferred.contains(videoIdOf(payload)))
+                "isDeferred" -> {
+                    val videoId = videoIdOf(payload)
+                    if (videoId.isBlank()) value(false) else value(app.deferred.contains(videoId))
+                }
 
                 "isDownloaded" -> {
                     val videoId = videoIdOf(payload)
-                    value(app.downloads.items.value.any { it.videoId == videoId })
+                    if (videoId.isBlank()) {
+                        value(false)
+                    } else {
+                        // «Скачано» — только завершённая загрузка, а не ошибка/отмена.
+                        value(
+                            app.downloads.items.value.any {
+                                it.videoId == videoId && it.status == DownloadStatus.DONE
+                            },
+                        )
+                    }
                 }
 
                 "status" -> JSONObject().apply {
                     put("ok", true)
                     put("tunnel", WebTunnelController.isRunning())
                     put("httpPort", WebTunnelController.httpPort.value)
-                    put("signedIn", Cookies.isSignedIn(currentCookies()))
+                    put("signedIn", isSignedIn())
                 }.toString()
 
                 "openDeferred" -> {
@@ -267,6 +294,19 @@ class WebBridge(
 
     private fun currentCookies(): String = settings().cookiesRaw
 
+    /**
+     * Cookies из WebView (m.youtube.com): вход в аккаунт определяется по ним,
+     * а не только по вручную вставленным cookies из настроек. Если WebView
+     * cookies пусты/не содержат входа — остаётся прежняя проверка settings.
+     */
+    private fun isSignedIn(): Boolean {
+        val web = runCatching {
+            CookieManager.getInstance().getCookie(YOUTUBE_ORIGIN)
+        }.getOrNull().orEmpty()
+        if (web.isNotBlank() && Cookies.isSignedIn(web)) return true
+        return Cookies.isSignedIn(currentCookies())
+    }
+
     private fun videoIdOf(payload: JSONObject): String {
         val direct = payload.optString("videoId")
         if (direct.isNotBlank()) return direct
@@ -326,5 +366,6 @@ class WebBridge(
 
     private companion object {
         const val TAG = "YtuWeb"
+        const val YOUTUBE_ORIGIN = "https://www.youtube.com"
     }
 }

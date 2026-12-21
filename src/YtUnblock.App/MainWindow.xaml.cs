@@ -42,7 +42,7 @@ public partial class MainWindow : Window
 
     private sealed record ToastMessage(string Text, DateTime At);
 
-    private sealed record DeferredEvent(string Kind, DeferredVideo Video, DateTime At, bool FilesDeleted);
+    private sealed record DeferredEvent(string Kind, DeferredVideo Video, DateTime At, bool FilesDeleted, bool FilesKept = false);
 
     private readonly AppLogger _log = AppLogger.Instance;
     private readonly SettingsStore _settingsStore;
@@ -111,6 +111,17 @@ public partial class MainWindow : Window
     {
         Interval = TimeSpan.FromSeconds(5)
     };
+    private readonly System.Windows.Threading.DispatcherTimer _pushTimer = new()
+    {
+        Interval = TimeSpan.FromMilliseconds(220)
+    };
+    private bool _pushDirty;
+    private bool _pushLoopRunning;
+    private CoreWebView2? _hookedCore;
+    private bool _scriptRegistered;
+    private bool _acceleratorAttached;
+    private bool _cleanupDone;
+    private readonly SemaphoreSlim _pinsLock = new(1, 1);
     private DoubleAnimation? _pulse;
 
     /// <summary>Set when Windows launched the app from the Startup folder and the tray is on.</summary>
@@ -159,11 +170,19 @@ public partial class MainWindow : Window
 
         ProbeSteps.ItemsSource = _probeSteps;
 
-        _winws.StateChanged += (_, _) => Dispatcher.Invoke(() =>
+        // BeginInvoke (not Invoke): StateChanged can fire while WinwsController
+        // holds its operation lock, and a synchronous UI dispatch from that
+        // thread can deadlock with shutdown on the UI thread.
+        _winws.StateChanged += (_, _) => Dispatcher.BeginInvoke(new Action(() =>
         {
+            if (_exitRequested)
+            {
+                return;
+            }
+
             UpdateStatusUi();
-            _ = PushStateAsync();
-        });
+            RequestStatePush();
+        }));
 
         if (System.Windows.Application.Current is { } app)
         {
@@ -171,6 +190,7 @@ public partial class MainWindow : Window
         }
 
         _statusTimer.Tick += OnStatusTick;
+        _pushTimer.Tick += OnPushTimerTick;
         Loaded += OnLoadedAsync;
         Closing += OnClosing;
         StateChanged += OnWindowStateChanged;
@@ -272,10 +292,24 @@ public partial class MainWindow : Window
             return;
         }
 
-        await ResolvePinsAsync();
+        // Pin mode embeds host-resolver-rules into Chromium, so pins must exist
+        // before WebView2 starts. Proxy mode resolves names in the loopback proxy:
+        // resolve pins lazily in the background so DoH/TLS probes do not delay
+        // the first page load (they are only needed for display and the speed test).
+        var pinMode = IsPinMode();
+        if (pinMode)
+        {
+            await ResolvePinsAsync();
+        }
+
         await InitializeBrowserAsync();
         _startupFinished = true;
         _statusTimer.Start();
+        if (!pinMode)
+        {
+            _ = ResolvePinsAsync();
+        }
+
         StartMonitor();
 
         if (App.RunAutotuneOnStart)
@@ -591,7 +625,25 @@ public partial class MainWindow : Window
         _log.Info($"Active strategy: {selected.Id} ({selected.Name}), verdict={selected.Verdict}");
     }
 
+    private bool IsPinMode() => string.Equals(
+        _settings.ProxyMode,
+        AppSettings.ProxyModePin,
+        StringComparison.OrdinalIgnoreCase);
+
     private async Task ResolvePinsAsync()
+    {
+        await _pinsLock.WaitAsync();
+        try
+        {
+            await ResolvePinsCoreAsync();
+        }
+        finally
+        {
+            _pinsLock.Release();
+        }
+    }
+
+    private async Task ResolvePinsCoreAsync()
     {
         try
         {
@@ -638,6 +690,36 @@ public partial class MainWindow : Window
         await PushStateAsync();
     }
 
+    private void OnNewWindowRequested(object? sender, CoreWebView2NewWindowRequestedEventArgs args)
+    {
+        args.Handled = true;
+        if (sender is CoreWebView2 core && Uri.TryCreate(args.Uri, UriKind.Absolute, out var uri))
+        {
+            core.Navigate(uri.ToString());
+        }
+    }
+
+    private void OnBrowserProcessFailed(object? sender, CoreWebView2ProcessFailedEventArgs args)
+    {
+        _log.Error($"WebView2 process failed: {args.ProcessFailedKind}");
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (_exitRequested)
+            {
+                return;
+            }
+
+            _browserFailed = true;
+            _browserDetail = "Браузер перестал отвечать";
+            ShowOverlay(
+                OverlayMode.Browser,
+                "Браузер перестал отвечать",
+                "Встроенный браузер остановился. Перезапустите его — видео и настройки вернутся.",
+                "Перезапустить",
+                "Открыть журнал");
+        }));
+    }
+
     private async Task InitializeBrowserAsync()
     {
         try
@@ -661,42 +743,46 @@ public partial class MainWindow : Window
             core.Settings.AreDefaultContextMenusEnabled = true;
             core.Settings.IsZoomControlEnabled = true;
 
-            core.NavigationStarting += OnNavigationStarting;
-            core.NavigationCompleted += OnNavigationCompleted;
-            core.WebMessageReceived += OnWebMessageReceived;
-            core.ContainsFullScreenElementChanged += OnContainsFullScreenElementChanged;
-            AttachFullScreenAccelerator();
-
-            core.NewWindowRequested += (_, args) =>
+            // Repeated InitializeBrowserAsync calls (tray restore, overlay retry)
+            // reuse the same CoreWebView2. Subscribe exactly once per instance.
+            if (!ReferenceEquals(_hookedCore, core))
             {
-                args.Handled = true;
-                if (Uri.TryCreate(args.Uri, UriKind.Absolute, out var uri))
+                if (_hookedCore is not null)
                 {
-                    core.Navigate(uri.ToString());
+                    _hookedCore.NavigationStarting -= OnNavigationStarting;
+                    _hookedCore.NavigationCompleted -= OnNavigationCompleted;
+                    _hookedCore.WebMessageReceived -= OnWebMessageReceived;
+                    _hookedCore.ContainsFullScreenElementChanged -= OnContainsFullScreenElementChanged;
+                    _hookedCore.NewWindowRequested -= OnNewWindowRequested;
+                    _hookedCore.ProcessFailed -= OnBrowserProcessFailed;
                 }
-            };
 
-            core.ProcessFailed += (_, args) =>
+                core.NavigationStarting += OnNavigationStarting;
+                core.NavigationCompleted += OnNavigationCompleted;
+                core.WebMessageReceived += OnWebMessageReceived;
+                core.ContainsFullScreenElementChanged += OnContainsFullScreenElementChanged;
+                core.NewWindowRequested += OnNewWindowRequested;
+                core.ProcessFailed += OnBrowserProcessFailed;
+                _hookedCore = core;
+                _scriptRegistered = false;
+                _acceleratorAttached = false;
+            }
+
+            if (!_acceleratorAttached)
             {
-                _log.Error($"WebView2 process failed: {args.ProcessFailedKind}");
-                Dispatcher.Invoke(() =>
+                AttachFullScreenAccelerator();
+                _acceleratorAttached = true;
+            }
+
+            if (!_scriptRegistered)
+            {
+                var script = LoadInjectionScript();
+                if (script is not null)
                 {
-                    _browserFailed = true;
-                    _browserDetail = "Браузер перестал отвечать";
-                    ShowOverlay(
-                        OverlayMode.Browser,
-                        "Браузер перестал отвечать",
-                        "Встроенный браузер остановился. Перезапустите его — видео и настройки вернутся.",
-                        "Перезапустить",
-                        "Открыть журнал");
-                });
-            };
-
-            var script = LoadInjectionScript();
-            if (script is not null)
-            {
-                await core.AddScriptToExecuteOnDocumentCreatedAsync(script);
-                _log.Info("YtUnblock settings script registered");
+                    await core.AddScriptToExecuteOnDocumentCreatedAsync(script);
+                    _scriptRegistered = true;
+                    _log.Info("YtUnblock settings script registered");
+                }
             }
 
             _browserInitialized = true;
@@ -1298,25 +1384,49 @@ public partial class MainWindow : Window
                     return;
                 }
 
+                // positionSec is only the resume point. watchedSec is the time the
+                // page actually played (seeks do not add to it), and "ended" is
+                // the media element's natural end event. A seek to >=90% therefore
+                // never marks a video as watched.
                 var position = Math.Max(0, ReadDouble(root, "positionSec"));
-                var watched = Math.Max(position, ReadDouble(root, "watchedSec"));
-                if (_deferred.RecordProgress(videoId, position, watched, duration, out var removed)
+                var watched = Math.Max(0, ReadDouble(root, "watchedSec"));
+                var ended = root.TryGetProperty("ended", out var endedElement)
+                            && endedElement.ValueKind == JsonValueKind.True;
+                if (_deferred.RecordProgress(videoId, position, watched, duration, out var removed, ended)
                     && removed is not null)
                 {
                     var deleted = 0;
-                    if (_settings.DeleteWatchedDownloads)
+                    var keptFiles = false;
+                    var downloadCount = _downloads.Snapshot()
+                        .Count(item => string.Equals(item.VideoId, removed.VideoId, StringComparison.Ordinal));
+                    if (downloadCount > 0)
                     {
-                        deleted = _downloads.DeleteAllForVideo(removed.VideoId);
-                        _log.Info(
-                            $"Deferred: watched video {removed.VideoId}; " +
-                            $"downloads deleted: {deleted}, setting deleteWatchedDownloads=true");
+                        // Never delete local media silently: only after the user
+                        // explicitly confirms while the setting is enabled.
+                        if (_settings.DeleteWatchedDownloads
+                            && !IsScreenshotMode()
+                            && ConfirmDeleteWatchedFiles(removed, downloadCount))
+                        {
+                            deleted = _downloads.DeleteAllForVideo(removed.VideoId);
+                            _log.Info(
+                                $"Deferred: watched video {removed.VideoId}; " +
+                                $"downloads deleted after confirmation: {deleted}");
+                        }
+                        else
+                        {
+                            keptFiles = true;
+                            _log.Info(
+                                $"Deferred: watched video {removed.VideoId}; " +
+                                $"downloads kept ({downloadCount} entr(y/ies), " +
+                                $"setting deleteWatchedDownloads={_settings.DeleteWatchedDownloads})");
+                        }
                     }
                     else
                     {
-                        _log.Info($"Deferred: watched video {removed.VideoId}; files kept (deleteWatchedDownloads=false)");
+                        _log.Info($"Deferred: watched video {removed.VideoId}; no local downloads");
                     }
 
-                    _deferredEvent = new DeferredEvent("watched", removed, DateTime.UtcNow, deleted > 0);
+                    _deferredEvent = new DeferredEvent("watched", removed, DateTime.UtcNow, deleted > 0, keptFiles);
                     _log.Info($"Deferred: auto-removed watched video {removed.VideoId}");
                 }
 
@@ -1340,6 +1450,18 @@ public partial class MainWindow : Window
                 await PushStateAsync();
                 break;
         }
+    }
+
+    private static bool ConfirmDeleteWatchedFiles(DeferredVideo video, int filesCount)
+    {
+        var title = string.IsNullOrWhiteSpace(video.Title) ? video.VideoId : Trim(video.Title, 80);
+        var result = System.Windows.MessageBox.Show(
+            $"Видео «{title}» просмотрено.\n\nУдалить скачанные файлы этого видео с компьютера ({filesCount})?",
+            "YtUnblock",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Question,
+            MessageBoxResult.No);
+        return result == MessageBoxResult.Yes;
     }
 
     /// <summary>
@@ -2171,9 +2293,12 @@ public partial class MainWindow : Window
             };
 
             Process.Start(psi);
-            StopProxy();
-            _winws.Dispose();
-            System.Windows.Application.Current.Shutdown();
+
+            // Same clean shutdown as a normal exit: marks the close as an exit so
+            // the tray does not cancel it, and releases yt-dlp/ffmpeg, media,
+            // proxy and deferred state through OnClosing -> CleanupForExit.
+            _exitRequested = true;
+            Close();
         }
         catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
         {
@@ -2475,7 +2600,8 @@ public partial class MainWindow : Window
                 progress,
                 _probeCts.Token);
 
-            if (outcome.Found && outcome.Best is not null)
+            // "Обход работает" is only shown when the winner is really running.
+            if (outcome.Found && outcome.Best is not null && _winws.Status == WinwsStatus.On)
             {
                 _probeSucceeded = true;
                 _settings.StrategyId = outcome.Best.Id;
@@ -2504,7 +2630,9 @@ public partial class MainWindow : Window
             else
             {
                 MarkPendingStepsSkipped();
-                ProbeSubtitle.Text = outcome.Message;
+                ProbeSubtitle.Text = outcome.Found
+                    ? "Победитель не запустился."
+                    : outcome.Message;
                 ProbeHint.Text = "Можно закрыть окно и попробовать снова.";
                 ProbeHint.Visibility = Visibility.Visible;
                 FinishProbe();
@@ -2771,28 +2899,103 @@ public partial class MainWindow : Window
 
     private void SetToast(string text)
     {
+        // Only updates state; the coalesced push below delivers it together with
+        // any other change instead of issuing a separate ExecuteScriptAsync.
         _toast = new ToastMessage(text, DateTime.UtcNow);
-        _ = PushStateAsync();
+        RequestStatePush();
     }
 
-    private async Task PushStateAsync()
+    /// <summary>
+    /// Requests a coalesced state push (200–300 ms debounce). Bursts of download
+    /// ticks, toasts and monitor snapshots collapse into one BuildState call.
+    /// </summary>
+    private void RequestStatePush(bool immediate = false)
     {
-        var core = Browser.CoreWebView2;
-        if (core is null)
+        if (Dispatcher.CheckAccess())
+        {
+            RequestStatePushCore(immediate);
+        }
+        else
+        {
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (!_exitRequested)
+                {
+                    RequestStatePushCore(immediate);
+                }
+            }));
+        }
+    }
+
+    private void RequestStatePushCore(bool immediate)
+    {
+        if (_exitRequested)
         {
             return;
         }
 
+        _pushDirty = true;
+        _pushTimer.Stop();
+        _pushTimer.Interval = TimeSpan.FromMilliseconds(immediate ? 1 : 220);
+        _pushTimer.Start();
+    }
+
+    private void OnPushTimerTick(object? sender, EventArgs e)
+    {
+        _pushTimer.Stop();
+        _ = FlushStatePushAsync();
+    }
+
+    /// <summary>
+    /// Single ordered pump for WebView state messages: only one ExecuteScriptAsync
+    /// is in flight, and changes that arrive meanwhile are sent in the next pass.
+    /// </summary>
+    private async Task FlushStatePushAsync()
+    {
+        if (_pushLoopRunning)
+        {
+            return;
+        }
+
+        _pushLoopRunning = true;
         try
         {
-            var json = JsonSerializer.Serialize(BuildState());
-            await core.ExecuteScriptAsync(
-                $"window.YtUnblock&&window.YtUnblock.applyState({json});");
+            while (_pushDirty)
+            {
+                var core = Browser.CoreWebView2;
+                if (core is null)
+                {
+                    _pushDirty = false;
+                    break;
+                }
+
+                _pushDirty = false;
+                try
+                {
+                    var json = JsonSerializer.Serialize(BuildState());
+                    await core.ExecuteScriptAsync(
+                        $"window.YtUnblock&&window.YtUnblock.applyState({json});");
+                }
+                catch (Exception ex)
+                {
+                    _log.Warn($"State push failed: {ex.Message}");
+                }
+            }
         }
-        catch (Exception ex)
+        finally
         {
-            _log.Warn($"State push failed: {ex.Message}");
+            _pushLoopRunning = false;
+            if (_pushDirty && !_exitRequested)
+            {
+                RequestStatePushCore(false);
+            }
         }
+    }
+
+    private Task PushStateAsync()
+    {
+        RequestStatePush();
+        return Task.CompletedTask;
     }
 
     private object BuildState()
@@ -2914,6 +3117,7 @@ public partial class MainWindow : Window
                 kind = _deferredEvent.Kind,
                 at = _deferredEvent.At.ToString("O"),
                 filesDeleted = _deferredEvent.FilesDeleted,
+                filesKept = _deferredEvent.FilesKept,
                 video = _deferredEvent.Video
             }
         };
@@ -3354,8 +3558,17 @@ public partial class MainWindow : Window
 
         if (!_browserInitialized)
         {
-            await ResolvePinsAsync();
+            var pinMode = IsPinMode();
+            if (pinMode)
+            {
+                await ResolvePinsAsync();
+            }
+
             await InitializeBrowserAsync();
+            if (!pinMode && _pins is null)
+            {
+                _ = ResolvePinsAsync();
+            }
         }
     }
 
@@ -4038,6 +4251,7 @@ public partial class MainWindow : Window
         }
         finally
         {
+            CleanupForExit();
             System.Windows.Application.Current.Shutdown();
         }
     }
@@ -4404,7 +4618,8 @@ public partial class MainWindow : Window
             $"QA auto-delete off: deferredContains={_deferred.Contains(videoId)} (expected false) " +
             $"readyKept={readyKept} folderFiles={filesKept} | deleteSetting=false");
 
-        _settings.DeleteWatchedDownloads = true;
+        // Restore the safe default instead of forcing the opt-in setting back on.
+        _settings.DeleteWatchedDownloads = false;
         await PushStateAsync();
         await Task.Delay(500);
     }
@@ -4479,22 +4694,97 @@ public partial class MainWindow : Window
             return;
         }
 
+        CleanupForExit();
+    }
+
+    /// <summary>
+    /// Shared shutdown path for window close, tray exit, elevated relaunch and
+    /// session end. Idempotent; stops timers, cancels probes, flushes deferred
+    /// state, stops yt-dlp/ffmpeg children, the media server, the tray icon,
+    /// the loopback proxy and the bypass controller.
+    /// </summary>
+    private void CleanupForExit()
+    {
+        if (_cleanupDone)
+        {
+            return;
+        }
+
+        _cleanupDone = true;
+        _exitRequested = true;
         _autotune.RestoreOnCancel = false;
-        _probeCts?.Cancel();
-        _navRetryCts?.Cancel();
+        try
+        {
+            _probeCts?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // the probe already finished
+        }
+
+        try
+        {
+            _navRetryCts?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // navigation retry already finished
+        }
+
         _statusTimer.Stop();
+        _pushTimer.Stop();
+        _pushDirty = false;
         _monitor?.Dispose();
         _monitor = null;
 
         _log.Info("=== YtUnblock shutting down ===");
-        _deferred.Flush();
-        _downloads.Shutdown();
-        _media.Dispose();
-        _tray?.Dispose();
+        try
+        {
+            _deferred.Flush();
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"Deferred flush failed: {ex.GetType().Name}: {ex.Message}");
+        }
+
+        try
+        {
+            _downloads.Shutdown();
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"Download shutdown failed: {ex.GetType().Name}: {ex.Message}");
+        }
+
+        try
+        {
+            _media.Dispose();
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"Media server stop failed: {ex.GetType().Name}: {ex.Message}");
+        }
+
+        try
+        {
+            _tray?.Dispose();
+        }
+        catch
+        {
+            // tray icon cleanup is best effort
+        }
+
         _tray = null;
         _trayToggle = null;
         StopProxy();
-        _winws.Dispose();
+        try
+        {
+            _winws.Dispose();
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"Bypass shutdown failed: {ex.GetType().Name}: {ex.Message}");
+        }
     }
 
     protected override void OnSourceInitialized(EventArgs e)

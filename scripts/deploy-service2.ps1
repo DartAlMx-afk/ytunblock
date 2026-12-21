@@ -11,7 +11,8 @@ try {
     Write-Host '=== copy full service layout ==='
     $repoRoot = Split-Path -Parent $PSScriptRoot
     $src = Join-Path $repoRoot 'src\YtUnblock.Service\bin\Release\net10.0-windows'
-    $dst = 'C:\Program Files\YtUnblock\service'
+    $dst = Join-Path $env:ProgramData 'YtUnblock\service'
+    New-Item -ItemType Directory -Force -Path $dst | Out-Null
     Copy-Item -Path (Join-Path $src '*') -Destination $dst -Recurse -Force
     Get-ChildItem $dst -Recurse -File | Select-Object FullName | Out-String | Out-Host
 

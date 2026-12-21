@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading.Channels;
 using YtUnblock.App.Models;
 
 namespace YtUnblock.App.Services;
@@ -32,8 +33,55 @@ public sealed partial class DownloadService : IDisposable
         _log = log;
         _store = store;
         _items = _store.Load();
+        SanitizeLoadedItems();
         _log.Info($"Downloads folder: {_store.Folder}");
         _worker = Task.Run(WorkerAsync);
+    }
+
+    /// <summary>
+    /// downloads.json is untrusted input: every entry must have a valid video id,
+    /// quality and matching key, and its media path is always rebuilt from those
+    /// fields instead of trusting the stored FilePath.
+    /// </summary>
+    private void SanitizeLoadedItems()
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var dropped = 0;
+        for (var index = _items.Count - 1; index >= 0; index--)
+        {
+            var item = _items[index];
+            item.VideoId ??= "";
+            item.Id ??= "";
+            var valid = IsSafeVideoId(item.VideoId)
+                        && item.Quality is 360 or 720 or 1080
+                        && string.Equals(item.Id, MakeId(item.VideoId, item.Quality), StringComparison.Ordinal)
+                        && seen.Add(item.Id);
+            if (!valid)
+            {
+                _items.RemoveAt(index);
+                dropped++;
+                continue;
+            }
+
+            var expected = BuildFilePath(item.VideoId, item.Quality);
+            if (!string.Equals(item.FilePath, expected, StringComparison.OrdinalIgnoreCase))
+            {
+                _log.Warn($"Download index path rebuilt for {item.Id}: stored path is not trusted");
+                item.FilePath = expected;
+            }
+
+            if (item.Status == DownloadItem.StatusReady && !File.Exists(item.FilePath))
+            {
+                item.Status = DownloadItem.StatusPaused;
+                item.Bytes = 0;
+            }
+        }
+
+        if (dropped > 0)
+        {
+            _log.Warn($"Download index: dropped {dropped} invalid entr(y/ies)");
+            _store.Save(_items);
+        }
     }
 
     /// <summary>Raised on progress and state changes; may come from a worker thread.</summary>
@@ -492,6 +540,7 @@ public sealed partial class DownloadService : IDisposable
             var found = _items.FirstOrDefault(entry => entry.Id == job.Id);
             if (found is null || found.Status != DownloadItem.StatusQueued)
             {
+                _cancelRequested.Remove(job.Id);
                 return;
             }
 
@@ -523,6 +572,15 @@ public sealed partial class DownloadService : IDisposable
 
         for (var attempt = 1; ; attempt++)
         {
+            // A cancel/delete issued while waiting between attempts must win
+            // over the retry and must not resurrect the item as "downloading".
+            if (ConsumeCancelIfPending(job.Id))
+            {
+                _log.Info($"Download paused by user before attempt: {job.Id} (part file kept)");
+                Notify(force: true);
+                return;
+            }
+
             var result = await RunAttemptAsync(job, ytDlp, ffmpeg, useDefaultClients).ConfigureAwait(false);
 
             if (result.Canceled)
@@ -605,6 +663,13 @@ public sealed partial class DownloadService : IDisposable
                 _log.Warn(
                     $"yt-dlp client override failed ({result.Reason}); retrying with default clients: {job.Id}");
                 await Task.Delay(500).ConfigureAwait(false);
+                if (ConsumeCancelIfPending(job.Id))
+                {
+                    _log.Info($"Download paused by user during retry delay: {job.Id} (part file kept)");
+                    Notify(force: true);
+                    return;
+                }
+
                 continue;
             }
 
@@ -635,16 +700,27 @@ public sealed partial class DownloadService : IDisposable
                 Notify(force: true);
                 await Task.Delay(TimeSpan.FromMilliseconds(1200 * attempt)).ConfigureAwait(false);
 
+                var pausedOrGone = false;
                 lock (_gate)
                 {
                     var found = _items.FirstOrDefault(entry => entry.Id == job.Id);
-                    if (found is null)
+                    if (_cancelRequested.Contains(job.Id) || found is null || found.Status != DownloadItem.StatusQueued)
                     {
-                        return;
+                        _cancelRequested.Remove(job.Id);
+                        pausedOrGone = true;
                     }
+                    else
+                    {
+                        found.Status = DownloadItem.StatusDownloading;
+                        _store.Save(_items);
+                    }
+                }
 
-                    found.Status = DownloadItem.StatusDownloading;
-                    _store.Save(_items);
+                if (pausedOrGone)
+                {
+                    _log.Info($"Download paused/deleted by user during 502 retry delay: {job.Id} (part file kept)");
+                    Notify(force: true);
+                    return;
                 }
 
                 continue;
@@ -798,29 +874,71 @@ public sealed partial class DownloadService : IDisposable
 
         using var process = new Process { StartInfo = startInfo };
         StreamWriter? logWriter = null;
+        // Both stdout and stderr pumps enqueue lines into one channel; a single
+        // writer task owns the StreamWriter, so the pipes never block on disk I/O
+        // and two pumps can never corrupt the log file.
+        var logChannel = Channel.CreateUnbounded<string>(new UnboundedChannelOptions
+        {
+            SingleReader = true,
+            SingleWriter = false
+        });
+        Task? logTask = null;
+
+        async Task FinishLogAsync()
+        {
+            logChannel.Writer.TryComplete();
+            if (logTask is not null)
+            {
+                try
+                {
+                    await logTask.ConfigureAwait(false);
+                }
+                catch
+                {
+                    // logging is best effort
+                }
+            }
+
+            try
+            {
+                logWriter?.Dispose();
+            }
+            catch
+            {
+                // ignore dispose races with a failed create
+            }
+
+            logWriter = null;
+        }
+
         try
         {
             logWriter = new StreamWriter(logPath, append: true, Encoding.UTF8) { AutoFlush = true };
-            await logWriter.WriteLineAsync(
+            logChannel.Writer.TryWrite(
                 $"# {DateTimeOffset.Now:O} {job.Id} {job.Quality}p proxy={(job.ProxyPort?.ToString() ?? "none")}");
-            await logWriter.WriteLineAsync($"# {ytDlp} {string.Join(' ', startInfo.ArgumentList.Select(Quote))}");
+            logChannel.Writer.TryWrite($"# {ytDlp} {string.Join(' ', startInfo.ArgumentList.Select(Quote))}");
+            var writer = logWriter;
+            logTask = Task.Run(() => WriteLogAsync(logChannel.Reader, writer));
         }
         catch (Exception ex)
         {
             _log.Warn($"Download log could not be created: {ex.Message}");
+            logWriter?.Dispose();
+            logWriter = null;
         }
 
         try
         {
             if (!process.Start())
             {
+                await FinishLogAsync().ConfigureAwait(false);
                 return new AttemptResult(false, false, false, "Не удалось запустить yt-dlp.", 0, TimeSpan.Zero, output, -1);
             }
         }
         catch (Exception ex)
         {
             _log.Error($"yt-dlp start failed for {job.Id}", ex);
-            logWriter?.Dispose();
+            await FinishLogAsync().ConfigureAwait(false);
             return new AttemptResult(
                 false,
                 false,
@@ -837,10 +955,10 @@ public sealed partial class DownloadService : IDisposable
             _processes[job.Id] = process;
         }
 
-        var stdoutTask = PumpAsync(job.Id, process.StandardOutput, logWriter, parseProgress: true);
+        var stdoutTask = PumpAsync(job.Id, process.StandardOutput, logChannel.Writer, parseProgress: true);
         // yt-dlp writes the [Merger] line to stdout, but redirecting both streams
         // through the same parser is harmless and catches version differences.
-        var stderrTask = PumpAsync(job.Id, process.StandardError, logWriter, parseProgress: true);
+        var stderrTask = PumpAsync(job.Id, process.StandardError, logChannel.Writer, parseProgress: true);
 
         try
         {
@@ -864,7 +982,7 @@ public sealed partial class DownloadService : IDisposable
             // output pumping must not change the result
         }
 
-        logWriter?.Dispose();
+        await FinishLogAsync().ConfigureAwait(false);
 
         bool canceled;
         lock (_gate)
@@ -929,7 +1047,7 @@ public sealed partial class DownloadService : IDisposable
         return new AttemptResult(false, false, tooLarge, Trim(reason, 300), 0, started.Elapsed, output, exitCode);
     }
 
-    private async Task PumpAsync(string id, StreamReader reader, StreamWriter? log, bool parseProgress)
+    private async Task PumpAsync(string id, StreamReader reader, ChannelWriter<string> log, bool parseProgress)
     {
         try
         {
@@ -941,17 +1059,8 @@ public sealed partial class DownloadService : IDisposable
                     break;
                 }
 
-                if (log is not null)
-                {
-                    try
-                    {
-                        await log.WriteLineAsync(line).ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                        // logging is best effort
-                    }
-                }
+                // Hand the line to the single log writer without awaiting disk I/O.
+                log.TryWrite(line);
 
                 if (parseProgress)
                 {
@@ -962,6 +1071,31 @@ public sealed partial class DownloadService : IDisposable
         catch (Exception ex)
         {
             _log.Warn($"yt-dlp output read failed for {id}: {ex.Message}");
+        }
+    }
+
+    private static async Task WriteLogAsync(ChannelReader<string> reader, StreamWriter writer)
+    {
+        try
+        {
+            while (await reader.WaitToReadAsync().ConfigureAwait(false))
+            {
+                while (reader.TryRead(out var line))
+                {
+                    try
+                    {
+                        await writer.WriteLineAsync(line).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // logging is best effort
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // logging is best effort
         }
     }
 
@@ -1117,6 +1251,14 @@ public sealed partial class DownloadService : IDisposable
         Changed?.Invoke();
     }
 
+    private bool ConsumeCancelIfPending(string id)
+    {
+        lock (_gate)
+        {
+            return _cancelRequested.Remove(id);
+        }
+    }
+
     private void KillProcess(Process process, string id)
     {
         try
@@ -1130,6 +1272,20 @@ public sealed partial class DownloadService : IDisposable
         catch (Exception ex)
         {
             _log.Warn($"yt-dlp stop failed for {id}: {ex.Message}");
+        }
+
+        // Wait for the process tree to really exit before Delete/Resume touches
+        // the media files or starts another yt-dlp for the same output path.
+        try
+        {
+            if (!process.WaitForExit(5000))
+            {
+                _log.Warn($"yt-dlp for {id} did not exit within 5 s after kill");
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"yt-dlp exit wait failed for {id}: {ex.Message}");
         }
     }
 
@@ -1188,7 +1344,8 @@ public sealed partial class DownloadService : IDisposable
 
                 if (name.StartsWith(quality + ".f", StringComparison.OrdinalIgnoreCase)
                     || name.StartsWith(quality + ".temp", StringComparison.OrdinalIgnoreCase)
-                    || name.EndsWith(".part", StringComparison.OrdinalIgnoreCase))
+                    || name.EndsWith(".part", StringComparison.OrdinalIgnoreCase)
+                    || name.EndsWith(".ytdl", StringComparison.OrdinalIgnoreCase))
                 {
                     DeleteOwnedFile(path);
                 }
@@ -1231,16 +1388,29 @@ public sealed partial class DownloadService : IDisposable
 
     private void DeleteOwnedFile(string path)
     {
-        try
+        for (var attempt = 0; attempt < 3; attempt++)
         {
-            if (File.Exists(path))
+            try
             {
-                File.Delete(path);
+                if (File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+
+                return;
             }
-        }
-        catch (Exception ex)
-        {
-            _log.Warn($"Download file delete failed ({Path.GetFileName(path)}): {ex.Message}");
+            catch (Exception ex) when (attempt < 2)
+            {
+                // The worker may still be closing the log or releasing the .part
+                // just after the killed process exited; retry briefly.
+                Thread.Sleep(80);
+                _ = ex;
+            }
+            catch (Exception ex)
+            {
+                _log.Warn($"Download file delete failed ({Path.GetFileName(path)}): {ex.Message}");
+                return;
+            }
         }
     }
 

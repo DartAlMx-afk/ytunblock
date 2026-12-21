@@ -5,7 +5,8 @@ data class UpdateInfo(
     val versionName: String,
     val versionCode: Int,
     val apkUrl: String,
-    val sha256: String?,
+    /** Обязательный SHA-256 APK (64 hex-символа). */
+    val sha256: String,
     val size: Long,
     val notes: String?,
 )

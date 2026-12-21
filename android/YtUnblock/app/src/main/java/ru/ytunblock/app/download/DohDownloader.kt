@@ -53,45 +53,67 @@ class DohDownloader(private val context: Context) {
         val audioUrl = resolved.audioUrl
         val audioPart = audioUrl?.let { File(dir, ".$itemId.audio.part") }
 
-        val userAgent = resolved.userAgent ?: InnerTubeClient.USER_AGENT
-        val videoSize = probeSize(resolved.videoUrl, userAgent)
-        val audioSize = audioUrl?.let { probeSize(it, userAgent) } ?: 0L
-        val total = if (videoSize > 0 && (audioUrl == null || audioSize > 0)) {
-            videoSize + audioSize
-        } else {
-            0L
-        }
-        val alreadyDone = videoPart.length() + (audioPart?.length() ?: 0)
-
-        onProgress(if (total > 0) (alreadyDone.toFloat() / total).coerceIn(0f, 0.5f) else 0f)
-
-        fetch(resolved.videoUrl, videoPart, userAgent, isCanceled) { written ->
-            reportProgress(onProgress, total, written)
-        }
-
-        if (audioPart != null) {
-            fetch(requireNotNull(audioUrl), audioPart, userAgent, isCanceled) { written ->
-                reportProgress(onProgress, total, videoSize + written)
+        try {
+            if (isCanceled()) throw DownloadCanceledException()
+            val userAgent = resolved.userAgent ?: InnerTubeClient.USER_AGENT
+            val videoSize = probeSize(resolved.videoUrl, userAgent)
+            if (isCanceled()) throw DownloadCanceledException()
+            val audioSize = audioUrl?.let { probeSize(it, userAgent) } ?: 0L
+            if (isCanceled()) throw DownloadCanceledException()
+            val total = if (videoSize > 0 && (audioUrl == null || audioSize > 0)) {
+                videoSize + audioSize
+            } else {
+                0L
             }
-            onProgress(0.97f)
-            val merged = merge(
-                video = videoPart,
-                audio = audioPart,
-                dir = dir,
-                base = base,
-                videoMime = resolved.videoMime,
-                audioMime = resolved.audioMime,
-            )
-            videoPart.delete()
-            audioPart.delete()
-            onProgress(1f)
-            return@withContext merged
-        }
+            val alreadyDone = videoPart.length() + (audioPart?.length() ?: 0)
 
-        val target = File(dir, "$base.${extensionFor(resolved.videoMime)}")
-        moveTo(videoPart, target)
-        onProgress(1f)
-        target
+            onProgress(if (total > 0) (alreadyDone.toFloat() / total).coerceIn(0f, 0.5f) else 0f)
+
+            fetch(resolved.videoUrl, videoPart, userAgent, isCanceled) { written ->
+                reportProgress(onProgress, total, written)
+            }
+            if (isCanceled()) throw DownloadCanceledException()
+
+            if (audioPart != null) {
+                fetch(requireNotNull(audioUrl), audioPart, userAgent, isCanceled) { written ->
+                    reportProgress(onProgress, total, videoSize + written)
+                }
+                if (isCanceled()) throw DownloadCanceledException()
+                onProgress(0.97f)
+                val merged = merge(
+                    video = videoPart,
+                    audio = audioPart,
+                    dir = dir,
+                    base = base,
+                    videoMime = resolved.videoMime,
+                    audioMime = resolved.audioMime,
+                    isCanceled = isCanceled,
+                )
+                if (isCanceled()) {
+                    merged.delete()
+                    throw DownloadCanceledException()
+                }
+                videoPart.delete()
+                audioPart.delete()
+                onProgress(1f)
+                return@withContext merged
+            }
+
+            if (isCanceled()) throw DownloadCanceledException()
+            val target = File(dir, "$base.${extensionFor(resolved.videoMime)}")
+            moveTo(videoPart, target)
+            if (isCanceled()) {
+                target.delete()
+                throw DownloadCanceledException()
+            }
+            onProgress(1f)
+            target
+        } catch (t: Throwable) {
+            // При отмене или ошибке не оставляем .part и недособранные файлы.
+            runCatching { videoPart.delete() }
+            runCatching { audioPart?.delete() }
+            throw t
+        }
     }
 
     // ------------------------------------------------------------- скачивание
@@ -196,6 +218,7 @@ class DohDownloader(private val context: Context) {
         base: String,
         videoMime: String?,
         audioMime: String?,
+        isCanceled: () -> Boolean,
     ): File {
         val mp4Friendly = (videoMime == null || videoMime.startsWith("video/mp4")) &&
             (audioMime == null || audioMime.startsWith("audio/mp4"))
@@ -207,11 +230,13 @@ class DohDownloader(private val context: Context) {
             )
         }
         if (mp4Friendly) {
+            if (isCanceled()) throw DownloadCanceledException()
             val mp4 = File(dir, "$base.mp4")
-            if (runFfmpeg(ffmpeg, video, audio, mp4, faststart = true)) return mp4
+            if (runFfmpeg(ffmpeg, video, audio, mp4, faststart = true, isCanceled = isCanceled)) return mp4
         }
+        if (isCanceled()) throw DownloadCanceledException()
         val mkv = File(dir, "$base.mkv")
-        if (runFfmpeg(ffmpeg, video, audio, mkv, faststart = false)) return mkv
+        if (runFfmpeg(ffmpeg, video, audio, mkv, faststart = false, isCanceled = isCanceled)) return mkv
         throw DownloadException("ffmpeg не смог склеить видео и звук")
     }
 
@@ -227,7 +252,9 @@ class DohDownloader(private val context: Context) {
         audio: File,
         out: File,
         faststart: Boolean,
+        isCanceled: () -> Boolean,
     ): Boolean {
+        if (isCanceled()) throw DownloadCanceledException()
         if (out.exists()) out.delete()
         val command = mutableListOf(
             ffmpeg.absolutePath,
@@ -258,16 +285,38 @@ class DohDownloader(private val context: Context) {
             }
         }.apply { isDaemon = true; start() }
 
-        val finished = runCatching { process.waitFor(180, TimeUnit.SECONDS) }.getOrDefault(false)
+        // Ждём короткими порциями, чтобы отмена убивала ffmpeg без задержки.
+        val deadline = System.currentTimeMillis() + FFMPEG_TIMEOUT_MS
+        var finished = false
+        while (true) {
+            if (isCanceled()) {
+                process.destroyForcibly()
+                reader.join(1_000)
+                runCatching { out.delete() }
+                Log.i(TAG, "ffmpeg: отменено")
+                throw DownloadCanceledException()
+            }
+            val remaining = deadline - System.currentTimeMillis()
+            if (remaining <= 0) break
+            val exited = runCatching {
+                process.waitFor(minOf(200L, remaining), TimeUnit.MILLISECONDS)
+            }.getOrDefault(false)
+            if (exited) {
+                finished = true
+                break
+            }
+        }
         if (!finished) {
             process.destroyForcibly()
             reader.join(1_000)
+            runCatching { out.delete() }
             Log.w(TAG, "ffmpeg: таймаут склейки")
             return false
         }
         reader.join(2_000)
         val ok = process.exitValue() == 0 && out.isFile && out.length() > 0
         if (!ok) {
+            runCatching { out.delete() }
             Log.w(TAG, "ffmpeg: код ${process.exitValue()} · ${log.takeLast(400)}")
         } else {
             Log.i(TAG, "ffmpeg: склеено ${out.name} · ${out.length()} байт")
@@ -315,8 +364,56 @@ class DohDownloader(private val context: Context) {
         }
     }
 
-    private companion object {
-        const val TAG = "DohDownloader"
-        const val FORBIDDEN = "\\/:*?\"<>|"
+    companion object {
+        private const val TAG = "DohDownloader"
+        private const val FORBIDDEN = "\\/:*?\"<>|"
+        private const val FFMPEG_TIMEOUT_MS = 180_000L
+        private val HIDDEN_PART = Regex("""^\.([^.]+)\.(?:video|audio)\.part$""")
+        private val BRACKET_ID = Regex("""\[([A-Za-z0-9_-]{6,})\]""")
+
+        /** Удаляет временные `.part` конкретной загрузки (наши и yt-dlp). */
+        fun deleteParts(root: File, itemId: String, videoId: String?) {
+            if (!root.exists()) return
+            val hiddenPrefix = ".$itemId."
+            val marker = videoId?.takeIf { it.isNotBlank() }?.let { "[$it]" }
+            runCatching {
+                root.walkTopDown()
+                    .filter { it.isFile && it.name.endsWith(".part") }
+                    .forEach { file ->
+                        val name = file.name
+                        if (name.startsWith(hiddenPrefix) ||
+                            (marker != null && name.contains(marker))
+                        ) {
+                            runCatching { file.delete() }
+                        }
+                    }
+            }
+        }
+
+        /**
+         * Чистит осиротевшие `.part` при старте сервиса: файл удаляется,
+         * только если он не принадлежит активной (QUEUED/RUNNING) загрузке.
+         */
+        fun cleanupOrphanParts(root: File, isActive: (String?, String?) -> Boolean) {
+            if (!root.exists()) return
+            runCatching {
+                root.walkTopDown()
+                    .filter { it.isFile && it.name.endsWith(".part") }
+                    .forEach { file ->
+                        val name = file.name
+                        val hiddenId = HIDDEN_PART.matchEntire(name)?.groupValues?.get(1)
+                        val keep = if (hiddenId != null) {
+                            isActive(hiddenId, null)
+                        } else {
+                            val videoId = BRACKET_ID.find(name)?.groupValues?.get(1)
+                            isActive(null, videoId)
+                        }
+                        if (!keep) {
+                            val deleted = runCatching { file.delete() }.getOrDefault(false)
+                            if (deleted) Log.i(TAG, "удалён осиротевший .part: $name")
+                        }
+                    }
+            }
+        }
     }
 }

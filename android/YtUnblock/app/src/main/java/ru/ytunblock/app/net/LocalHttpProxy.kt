@@ -48,6 +48,9 @@ class LocalHttpProxy(private val socksPortProvider: () -> Int) {
 
     private data class HttpRequest(val host: String, val port: Int, val path: String)
 
+    /** Заголовок запроса и байты, прочитанные из потока после него. */
+    private class Head(val text: String, val extra: ByteArray)
+
     private val running = AtomicBoolean(false)
     private val slots = Semaphore(MAX_CONNECTIONS)
     private val active = ConcurrentHashMap.newKeySet<Socket>()
@@ -166,7 +169,7 @@ class LocalHttpProxy(private val socksPortProvider: () -> Int) {
                 TunnelLog.add("proxy", "пустой заголовок — 400")
                 return
             }
-            val lines = head.split("\r\n")
+            val lines = head.text.split("\r\n")
             val parts = lines.firstOrNull().orEmpty().split(' ').filter { it.isNotEmpty() }
             if (parts.size < 3) {
                 respond(output, "400 Bad Request")
@@ -194,7 +197,10 @@ class LocalHttpProxy(private val socksPortProvider: () -> Int) {
                 output.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
                 output.flush()
                 handshakeDone = true
-                val bytes = relay(client, tunnel)
+                // Relay — это уже не handshake: таймаут чтения рвал бы idle/WebSocket.
+                runCatching { client.soTimeout = 0 }
+                runCatching { tunnel.soTimeout = 0 }
+                val bytes = relay(client, tunnel, head.extra)
                 TunnelLog.add(
                     "proxy",
                     "$label закрыт: ↑${bytes.up} ↓${bytes.down} Б за ${msSince(startedAt)} мс",
@@ -216,7 +222,9 @@ class LocalHttpProxy(private val socksPortProvider: () -> Int) {
             active += upstream
             writeHead(upstream.getOutputStream(), method, request.path, version, headers)
             handshakeDone = true
-            val bytes = relay(client, upstream)
+            runCatching { client.soTimeout = 0 }
+            runCatching { upstream.soTimeout = 0 }
+            val bytes = relay(client, upstream, head.extra)
             TunnelLog.add(
                 "proxy",
                 "$label закрыт: ↑${bytes.up} ↓${bytes.down} Б за ${msSince(startedAt)} мс",
@@ -291,21 +299,36 @@ class LocalHttpProxy(private val socksPortProvider: () -> Int) {
 
     // ---------------------------------------------------------------- разбор ---
 
-    /** Читает заголовок до пустой строки; тело остаётся в потоке для relay. */
-    private fun readHead(input: InputStream): String? {
+    /**
+     * Читает заголовок до пустой строки. Чтение буферное (кусками), а байты,
+     * попавшие в тот же кусок после заголовка (тело запроса / TLS-приветствие),
+     * возвращаются в [Head.extra] и уходят в relay первыми.
+     */
+    private fun readHead(input: InputStream): Head? {
         val buffer = ByteArray(MAX_HEAD)
+        val chunk = ByteArray(4096)
         var length = 0
         while (length < MAX_HEAD) {
-            val byte = input.read()
-            if (byte < 0) return null
-            buffer[length++] = byte.toByte()
-            if (length >= 4 &&
-                buffer[length - 4] == 13.toByte() &&
-                buffer[length - 3] == 10.toByte() &&
-                buffer[length - 2] == 13.toByte() &&
-                buffer[length - 1] == 10.toByte()
-            ) {
-                return String(buffer, 0, length - 4, Charsets.ISO_8859_1)
+            val read = input.read(chunk)
+            if (read < 0) return null
+            if (read == 0) continue
+            var i = 0
+            while (i < read) {
+                if (length >= MAX_HEAD) return null
+                buffer[length++] = chunk[i++]
+                if (length >= 4 &&
+                    buffer[length - 4] == 13.toByte() &&
+                    buffer[length - 3] == 10.toByte() &&
+                    buffer[length - 2] == 13.toByte() &&
+                    buffer[length - 1] == 10.toByte()
+                ) {
+                    val headerEnd = length - 4
+                    val extra = if (i < read) chunk.copyOfRange(i, read) else ByteArray(0)
+                    return Head(
+                        String(buffer, 0, headerEnd, Charsets.ISO_8859_1),
+                        extra,
+                    )
+                }
             }
         }
         return null
@@ -394,21 +417,50 @@ class LocalHttpProxy(private val socksPortProvider: () -> Int) {
 
     private data class RelayBytes(val up: Long, val down: Long)
 
-    private fun relay(client: Socket, target: Socket): RelayBytes {
+    private fun relay(client: Socket, target: Socket, clientPrefix: ByteArray): RelayBytes {
         val upBytes = AtomicLong(0)
-        val up = Thread({ upBytes.set(pipe(client, target)) }, "ytu-proxy-up").apply { isDaemon = true }
+        val up = Thread({
+            val total = runCatching {
+                pipe(
+                    input = client.getInputStream(),
+                    output = target.getOutputStream(),
+                    prefix = clientPrefix,
+                    fromSocket = client,
+                    toSocket = target,
+                )
+            }.onFailure {
+                runCatching { client.close() }
+                runCatching { target.close() }
+            }.getOrDefault(0L)
+            upBytes.set(total)
+        }, "ytu-proxy-up").apply { isDaemon = true }
         up.start()
-        val downBytes = pipe(target, client)
+        val downBytes = pipe(
+            input = target.getInputStream(),
+            output = client.getOutputStream(),
+            prefix = null,
+            fromSocket = target,
+            toSocket = client,
+        )
         // Вторая сторона обычно уже получила EOF; не ждём её бесконечно.
         runCatching { up.join(2_000) }
         return RelayBytes(upBytes.get(), downBytes)
     }
 
-    private fun pipe(from: Socket, to: Socket): Long {
+    private fun pipe(
+        input: InputStream,
+        output: OutputStream,
+        prefix: ByteArray?,
+        fromSocket: Socket,
+        toSocket: Socket,
+    ): Long {
         var total = 0L
         try {
-            val input = from.getInputStream()
-            val output = to.getOutputStream()
+            if (prefix != null && prefix.isNotEmpty()) {
+                output.write(prefix)
+                output.flush()
+                total += prefix.size
+            }
             val buffer = ByteArray(BUFFER_SIZE)
             while (true) {
                 val read = input.read(buffer)
@@ -419,9 +471,12 @@ class LocalHttpProxy(private val socksPortProvider: () -> Int) {
                     total += read
                 }
             }
-            runCatching { to.shutdownOutput() }
+            runCatching { toSocket.shutdownOutput() }
         } catch (_: IOException) {
-            // Пир закрыл соединение или сработал таймаут — это штатный конец.
+            // Ошибка в одном направлении: закрываем оба сокета, чтобы второе
+            // направление не осталось висеть на чтении.
+            runCatching { fromSocket.close() }
+            runCatching { toSocket.close() }
         }
         return total
     }

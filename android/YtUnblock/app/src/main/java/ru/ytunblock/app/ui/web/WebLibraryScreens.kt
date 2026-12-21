@@ -86,6 +86,32 @@ internal data class LocalMediaMeta(
     val artist: String? = null,
 )
 
+/** Наличие и размер файла на диске; null — ещё проверяется в фоне. */
+internal data class LocalFileInfo(
+    val exists: Boolean,
+    val size: Long,
+)
+
+/** Проверка файла (exists/length) в IO, не в композиции и не на main. */
+@Composable
+internal fun rememberLocalFileInfo(path: String?): LocalFileInfo? {
+    val state = produceState<LocalFileInfo?>(initialValue = null, path) {
+        value = if (path.isNullOrBlank()) {
+            LocalFileInfo(exists = false, size = 0L)
+        } else {
+            withContext(Dispatchers.IO) {
+                val file = File(path)
+                val exists = runCatching { file.exists() }.getOrDefault(false)
+                LocalFileInfo(
+                    exists = exists,
+                    size = if (exists) runCatching { file.length() }.getOrDefault(0L) else 0L,
+                )
+            }
+        }
+    }
+    return state.value
+}
+
 @Composable
 internal fun rememberLocalMediaMeta(path: String?): LocalMediaMeta? {
     val state = produceState<LocalMediaMeta?>(initialValue = null, path) {
@@ -525,9 +551,11 @@ private fun DownloadCard(
     onDelete: () -> Unit,
 ) {
     val shape = RoundedCornerShape(14.dp)
-    val file = item.filePath?.let(::File)
-    val fileExists = file?.exists() == true
-    val fileSize = if (fileExists) file?.length() ?: 0L else 0L
+    // exists()/length() — только в фоне (produceState + Dispatchers.IO).
+    val fileInfo = rememberLocalFileInfo(
+        if (item.status == DownloadStatus.DONE) item.filePath else null,
+    )
+    val fileExists = fileInfo?.exists == true
     val meta = rememberLocalMediaMeta(
         if (item.status == DownloadStatus.DONE && fileExists) item.filePath else null,
     )
@@ -558,8 +586,7 @@ private fun DownloadCard(
                 CardTitle(item.title)
                 DownloadMetaRow(
                     item = item,
-                    fileExists = fileExists,
-                    fileSize = fileSize,
+                    fileInfo = fileInfo,
                     durationText = durationText,
                 )
                 when (item.status) {
@@ -652,8 +679,7 @@ private fun DownloadCard(
 @Composable
 private fun DownloadMetaRow(
     item: DownloadItem,
-    fileExists: Boolean,
-    fileSize: Long,
+    fileInfo: LocalFileInfo?,
     durationText: String?,
 ) {
     Row(
@@ -666,18 +692,19 @@ private fun DownloadMetaRow(
         when (item.status) {
             DownloadStatus.DONE -> {
                 StatusDot(YtUi.GreenDot)
+                val missing = fileInfo != null && !fileInfo.exists
                 Text(
-                    text = if (fileExists) "Готово" else "Файл не найден",
+                    text = if (missing) "Файл не найден" else "Готово",
                     color = YtUi.Green,
                     fontSize = 11.sp,
                     lineHeight = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                 )
-                if (fileExists && fileSize > 0) {
+                if (fileInfo != null && fileInfo.exists && fileInfo.size > 0) {
                     MetaDot()
                     Text(
-                        text = Storage.formatBytes(fileSize),
+                        text = Storage.formatBytes(fileInfo.size),
                         color = YtUi.Dim,
                         fontSize = 11.sp,
                         lineHeight = 14.sp,

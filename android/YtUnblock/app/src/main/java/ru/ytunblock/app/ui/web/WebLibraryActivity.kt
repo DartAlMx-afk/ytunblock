@@ -33,6 +33,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color as ComposeColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import ru.ytunblock.app.YtApp
 import ru.ytunblock.app.data.DownloadItem
 import ru.ytunblock.app.data.DownloadStatus
@@ -40,6 +45,14 @@ import ru.ytunblock.app.download.DownloadService
 import ru.ytunblock.app.ui.theme.YtTheme
 import ru.ytunblock.app.util.YouTubeUrl
 import java.io.File
+
+/** Фоновые удаления файлов библиотеки: не блокируют main и переживают закрытие экрана. */
+private val libraryIoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+private fun deleteFileAsync(path: String?) {
+    if (path.isNullOrBlank()) return
+    libraryIoScope.launch { runCatching { File(path).delete() } }
+}
 
 /**
  * «Отложенные» и «Загрузки» внутри web-сборки: тёмная тема YouTube поверх
@@ -180,16 +193,31 @@ private fun WebLibraryScreen(
     }
 
     fun retry(item: DownloadItem) {
+        val appContext = context.applicationContext
+        app.initEngine()
         if (item.status == DownloadStatus.CANCELED || item.status == DownloadStatus.ERROR) {
-            item.filePath?.let { path -> runCatching { File(path).delete() } }
+            val path = item.filePath
             app.downloads.remove(item.id)
+            if (path == null) {
+                DownloadService.retry(appContext, item)
+            } else {
+                // Удаляем старый файл в фоне и только потом запускаем повтор,
+                // чтобы не гоняться с новой загрузкой за тот же путь.
+                libraryIoScope.launch {
+                    runCatching { File(path).delete() }
+                    withContext(Dispatchers.Main) {
+                        DownloadService.retry(appContext, item)
+                    }
+                }
+            }
+        } else {
+            DownloadService.retry(appContext, item)
         }
-        DownloadService.retry(context.applicationContext, item)
     }
 
     fun deleteDownload(item: DownloadItem) {
-        item.filePath?.let { path -> runCatching { File(path).delete() } }
         app.downloads.remove(item.id)
+        deleteFileAsync(item.filePath)
     }
 
     fun clearDownloads() {
@@ -200,8 +228,8 @@ private fun WebLibraryScreen(
             if (item.status == DownloadStatus.RUNNING || item.status == DownloadStatus.QUEUED) {
                 DownloadService.cancel(context.applicationContext, item.id)
             } else {
-                item.filePath?.let { path -> runCatching { File(path).delete() } }
                 app.downloads.remove(item.id)
+                deleteFileAsync(item.filePath)
             }
         }
     }
@@ -266,6 +294,7 @@ private fun WebLibraryScreen(
                         items = deferred,
                         onWatch = { onOpenInYouTube(it.id) },
                         onDownload = { item ->
+                            app.initEngine()
                             DownloadService.enqueue(
                                 context.applicationContext,
                                 item.url,

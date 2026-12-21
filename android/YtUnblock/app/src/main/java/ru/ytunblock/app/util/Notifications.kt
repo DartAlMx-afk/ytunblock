@@ -21,9 +21,10 @@ object Notifications {
     const val CHANNEL_VPN = "vpn_status"
     const val VPN_ATTENTION_ID = 1002
 
-    // VPN-сервис занимает 1001, поэтому загрузки — 2001: иначе уведомления
-    // двух foreground-сервисов перетирали бы друг друга.
+    // VPN-сервис занимает 1001, загрузки — 2001, туннель web-оболочки — 2002:
+    // иначе уведомления foreground-сервисов перетирали бы друг друга.
     const val FOREGROUND_ID = 2001
+    const val TUNNEL_FOREGROUND_ID = 2002
 
     fun createChannels(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return

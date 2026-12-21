@@ -6,8 +6,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val appVersionName = "1.2.1"
-val appVersionCode = 5
+val appVersionName = "1.2.2"
+val appVersionCode = 6
 
 // Секреты подписи не хранятся в репозитории: local.properties (в .gitignore)
 // или переменные окружения RELEASE_STORE_FILE / RELEASE_STORE_PASSWORD / ...
@@ -19,10 +19,10 @@ val localProps = Properties().apply {
 fun secret(name: String): String? =
     (localProps.getProperty(name) ?: System.getenv(name))?.takeIf { it.isNotBlank() }
 
-// Сайт обновлений в локальной сети (только web-сборка). Для нативных flavor
-// поле пустое — апдейтер выключен. Замените 192.168.1.100 на IP вашего ПК или
-// задайте WEB_UPDATE_URL в local.properties / переменной окружения.
-val webUpdateUrl = secret("WEB_UPDATE_URL") ?: "http://192.168.1.100:8080/update.json"
+// Сайт обновлений (только web-сборка). В публичной сборке адрес по умолчанию пуст —
+// апдейтер выключен, чтобы не вшивать чужой приватный IP. Задайте WEB_UPDATE_URL
+// в local.properties или переменной окружения (например, http://<ip-пк>:8080/update.json).
+val webUpdateUrl = secret("WEB_UPDATE_URL") ?: ""
 
 val releaseStoreFile = secret("RELEASE_STORE_FILE")
 

@@ -1,0 +1,179 @@
+﻿YtUnblock — уведомления о сторонних компонентах и лицензиях
+================================================================
+
+Собственный код YtUnblock (исходники этого репозитория: приложение WPF,
+служба YtUnblockSvc, Android-клиент, сервер раздачи APK, скрипты установки)
+распространяется по лицензии MIT. Полный текст — в файле LICENSE в корне
+репозитория и в каталоге licenses\ рядом с установленной программой.
+
+Ниже перечислены сторонние компоненты, которые входят в состав установщика
+Windows (MSI) и Android APK. Для каждого компонента указаны лицензия и
+официальный источник. Компоненты поставляются "как есть", без гарантий.
+Тексты лицензий и уведомления авторов компонентов имеют приоритет над этим
+файлом. Ссылки на исходный код обязательны для соблюдения GPL/LGPL.
+
+----------------------------------------------------------------
+1. Установщик Windows (MSI): %ProgramFiles%\YtUnblock и компоненты
+----------------------------------------------------------------
+
+1.1. .NET 10 / .NET Desktop Runtime (WPF, WindowsDesktop, self-contained)
+     Файлы: YtUnblock.exe, YtUnblock.dll, YtUnblock.Service.exe,
+            System.*.dll, Presentation*.dll, WindowsBase.dll, coreclr.dll,
+            hostfxr.dll, hostpolicy.dll и др.
+     Лицензия: MIT
+     Автор: .NET Foundation and Contributors
+     Исходники/лицензия: https://github.com/dotnet/runtime/blob/main/LICENSE.TXT
+
+1.2. Microsoft Edge WebView2 (SDK Microsoft.Web.WebView2 и Runtime)
+     Файлы: Microsoft.Web.WebView2.*.dll, WebView2Loader.dll;
+            prereq\MicrosoftEdgeWebView2RuntimeInstallerX64.exe
+            (Evergreen Standalone Installer x64, устанавливает WebView2
+            Runtime, если он отсутствует в системе).
+     Лицензия: проприетарные условия Microsoft (Microsoft Software License
+               Terms / WebView2 Runtime terms). Код не является открытым.
+     Автор: Microsoft Corporation
+     Сведения: https://developer.microsoft.com/microsoft-edge/webview2/
+               https://learn.microsoft.com/microsoft-edge/webview2/
+
+1.3. yt-dlp
+     Файл: tools\yt-dlp.exe (версия 2026.10.26)
+     Лицензия: Unlicense (посвящение в общественное достояние)
+     Автор: yt-dlp contributors
+     Исходники/лицензия: https://github.com/yt-dlp/yt-dlp
+                         https://github.com/yt-dlp/yt-dlp/blob/master/LICENSE
+     Примечание: исполняемый файл собран как автономный (PyInstaller) и
+     содержит Python (PSF License 2.0, https://docs.python.org/3/license.html)
+     и сторонние библиотеки из состава yt-dlp; их перечень и лицензии см. в
+     репозитории yt-dlp и в выводе `yt-dlp --verbose`/исходниках сборки.
+
+1.4. FFmpeg
+     Файл: tools\ffmpeg.exe — сборка "ffmpeg version 9.1-full_build-www.gyan.dev"
+     Лицензия: GNU General Public License v3 (GPLv3)
+     Авторы: FFmpeg developers; сборка — Gyan.dev (конфигурация с
+              --enable-gpl --enable-version3; сборки Gyan.dev лицензированы
+              как GPLv3).
+     Исходный код FFmpeg: https://ffmpeg.org/download.html
+     Исходники сборки:    https://www.gyan.dev/ffmpeg/builds/#sources
+     Текст GPLv3:         https://www.gnu.org/licenses/gpl-3.0.html
+     Примечание: сборка включает сторонние библиотеки (x264, x265, libvpx,
+     libaom, libdav1d, lame, opus и др.) под GPL/LGPL/BSD-подобными
+     лицензиями; полный перечень — в `ffmpeg -L` и в COPYING.GPLv3
+     исходников FFmpeg.
+
+1.5. WinDivert
+     Файлы: bundle\bin\WinDivert.dll, bundle\bin\WinDivert64.sys
+     Лицензия: GNU Lesser General Public License v3 (LGPLv3)
+     Автор: Basil (basil00) и участники проекта WinDivert
+     Исходный код: https://github.com/basil00/WinDivert
+     Текст LGPLv3: https://www.gnu.org/licenses/lgpl-3.0.html
+
+1.6. zapret (winws)
+     Файл: bundle\bin\winws.exe
+     Лицензия: MIT
+     Автор: bol-van и участники проекта zapret
+     Исходный код: https://github.com/bol-van/zapret
+
+1.7. Flowseal zapret bundle (zapret-discord-youtube 1.10.4)
+     Файлы: bundle\bin\*.bin, bundle\lists\*.txt, прочие файлы бандла
+     Лицензия: MIT (условия проекта Flowseal/zapret-discord-youtube)
+     Исходный код: https://github.com/Flowseal/zapret-discord-youtube
+     Примечание: в составе бандла поставляется cygwin1.dll (Cygwin 3.4.10,
+     Copyright (c) Red Hat, Inc. и другие), распространяемая по GPL v2+ с
+     исключением для Cygwin; исходный код: https://cygwin.com/ ,
+     условия: https://cygwin.com/licensing.html
+
+----------------------------------------------------------------
+2. Android APK (YtUnblock для Android)
+----------------------------------------------------------------
+
+2.1. Kotlin stdlib, kotlinx.coroutines
+     Лицензия: Apache License 2.0
+     Автор: JetBrains s.r.o. и участники
+     Исходники: https://github.com/JetBrains/kotlin
+                https://github.com/Kotlin/kotlinx.coroutines
+
+2.2. AndroidX (core-ktx, activity-compose, lifecycle-runtime-ktx,
+     lifecycle-runtime-compose, lifecycle-service, webkit, Compose UI /
+     Material3 BOM 2024.10.01)
+     Лицензия: Apache License 2.0
+     Автор: The Android Open Source Project
+     Исходники: https://android.googlesource.com/platform/frameworks/support/
+                https://developer.android.com/jetpack/androidx
+
+2.3. Android Media3 / ExoPlayer (media3-exoplayer, media3-ui, media3-session,
+     media3-datasource-okhttp 1.4.1)
+     Лицензия: Apache License 2.0
+     Автор: The Android Open Source Project
+     Исходники: https://github.com/androidx/media
+
+2.4. OkHttp 4.12.0, Okio
+     Лицензия: Apache License 2.0
+     Автор: Square, Inc.
+     Исходники: https://github.com/square/okhttp
+                https://github.com/square/okio
+
+2.5. Coil (coil-compose 2.7.0)
+     Лицензия: Apache License 2.0
+     Автор: Coil Contributors
+     Исходники: https://github.com/coil-kt/coil
+
+2.6. youtubedl-android (library 0.14.0, ffmpeg 0.14.0)
+     Лицензия: GNU General Public License v3 (GPLv3)
+     Автор: yausername и участники youtubedl-android
+     Исходный код: https://github.com/yausername/youtubedl-android
+     Текст GPLv3: https://www.gnu.org/licenses/gpl-3.0.html
+     Примечание: библиотека включает Python (PSF License 2.0), yt-dlp
+     (Unlicense) и компоненты FFmpeg; см. репозиторий проекта.
+
+2.7. ciadpi / byedpi (libciadpi.so)
+     Лицензия: MIT (Copyright (c) 2024 hufrea)
+     Автор: hufrea
+     Исходный код: https://github.com/hufrea/byedpi
+
+2.8. hev-socks5-tunnel (libhev-socks5-tunnel.so), hev-task-system, yaml
+     Лицензия: MIT (Copyright (c) 2022 hev)
+     Автор: hev
+     Исходный код: https://github.com/heiher/hev-socks5-tunnel
+     Примечание: в состав hev-socks5-tunnel входит lwIP (Copyright (c)
+     2001-2002 Swedish Institute of Computer Science, BSD 3-Clause,
+     https://github.com/lwip-tcpip/lwip). Компонент wintun в Android-сборку
+     не входит.
+
+----------------------------------------------------------------
+3. Текст лицензии MIT (для компонентов YtUnblock, .NET, zapret,
+   Flowseal bundle, ciadpi/hev и других компонентов под MIT)
+----------------------------------------------------------------
+
+MIT License
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+----------------------------------------------------------------
+4. Ссылки на полные тексты других лицензий
+----------------------------------------------------------------
+
+Apache License 2.0: https://www.apache.org/licenses/LICENSE-2.0
+GNU GPL v3:         https://www.gnu.org/licenses/gpl-3.0.html
+GNU LGPL v3:        https://www.gnu.org/licenses/lgpl-3.0.html
+BSD 3-Clause:       https://opensource.org/license/bsd-3-clause
+Unlicense:          https://unlicense.org/
+PSF License 2.0:    https://docs.python.org/3/license.html
+
+Полные тексты лицензий также распространяются вместе с соответствующими
+пакетами и исходными кодами по ссылкам выше.

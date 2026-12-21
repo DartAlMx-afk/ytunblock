@@ -85,12 +85,20 @@ class PlaybackController(
     private var autoAdvanceGuard = false
     /** Один повтор через yt-dlp, если InnerTube-поток не открылся. */
     private var ytdlpRetryDone = false
+    private var connecting = false
 
     private val controller: MediaController? get() = connected.value
 
     init {
-        connect()
+        // MediaController/PlaybackService подключаем лениво — при первом
+        // запуске воспроизведения (см. ensureConnected), чтобы холодный старт
+        // web-оболочки не поднимал ExoPlayer и MediaSession.
         startPositionTicker()
+    }
+
+    private fun ensureConnected() {
+        if (connected.value != null || connecting) return
+        connect()
     }
 
     // ------------------------------------------------------------------ вход
@@ -183,6 +191,7 @@ class PlaybackController(
     // --------------------------------------------------------------- команды
 
     fun togglePlay() {
+        ensureConnected()
         val c = controller ?: return
         when {
             c.playbackState == Player.STATE_ENDED -> {
@@ -275,6 +284,7 @@ class PlaybackController(
     )
 
     private fun play(request: Request, seekTo: Long? = null) {
+        ensureConnected()
         resolveJob?.cancel()
         resolveJob = null
         prefetchJob?.cancel()
@@ -338,6 +348,9 @@ class PlaybackController(
     }
 
     private fun resolveAndStart(request: Request) {
+        // Сетевой резолв может уйти на резерв yt-dlp: готовим движок заранее,
+        // но только при реальном воспроизведении, а не на старте приложения.
+        app.initEngine()
         if (controller == null) {
             pendingOpen = request
             state.value = PlayState.Resolving("Подключаем плеер…")
@@ -570,9 +583,11 @@ class PlaybackController(
     }
 
     private fun connect() {
+        connecting = true
         val token = SessionToken(app, ComponentName(app, PlaybackService::class.java))
         val future = MediaController.Builder(app, token).buildAsync()
         future.addListener({
+            connecting = false
             runCatching { future.get() }
                 .onSuccess { controller ->
                     connected.value = controller

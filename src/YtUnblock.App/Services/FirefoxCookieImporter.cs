@@ -37,15 +37,15 @@ public static class FirefoxCookieImporter
         log.Info(
             $"Firefox import: profile {profile.Name}, database {profile.LastWrite:yyyy-MM-dd HH:mm} UTC");
 
-        var tempDirectory = Path.Combine(
+        var tempRoot = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "YtUnblock",
             "tmp");
-        Directory.CreateDirectory(tempDirectory);
-
-        var copyPath = Path.Combine(tempDirectory, $"cookies-{Guid.NewGuid():N}.sqlite");
+        var tempDirectory = Path.Combine(tempRoot, $"firefox-{Guid.NewGuid():N}");
+        var copyPath = Path.Combine(tempDirectory, "cookies.sqlite");
         try
         {
+            Directory.CreateDirectory(tempDirectory);
             CopyDatabase(profile.CookiesPath, copyPath);
 
             var cookies = FirefoxCookieReader.Read(copyPath, log);
@@ -115,9 +115,11 @@ public static class FirefoxCookieImporter
             {
                 try
                 {
-                    if (File.Exists(copyPath))
+                    // Removes cookies.sqlite together with its -wal/-shm sidecars
+                    // and any SQLite journal left in the private temp folder.
+                    if (Directory.Exists(tempDirectory))
                     {
-                        File.Delete(copyPath);
+                        Directory.Delete(tempDirectory, recursive: true);
                     }
 
                     break;

@@ -28,6 +28,7 @@ import ru.ytunblock.app.util.Notifications
 import ru.ytunblock.app.util.VpnProxy
 import ru.ytunblock.app.util.YtdlpPatcher
 import ru.ytunblock.app.net.Doh
+import ru.ytunblock.app.updater.UpdateManager
 import ru.ytunblock.app.vpn.VpnPrefs
 import ru.ytunblock.app.vpn.VpnState
 import java.io.File
@@ -99,7 +100,11 @@ class YtApp : Application(), ImageLoaderFactory {
         observeVpnProxy()
         refreshDohStatus(force = true)
         Notifications.createChannels(this)
-        initEngine()
+        UpdateManager.install(this)
+        // В web-сборке движок yt-dlp/ffmpeg нужен только как резерв для
+        // плеера и загрузок — не тратим старт оболочки на Python. Нативные
+        // сборки по-прежнему готовят движок сразу.
+        if (!BuildConfig.WEB_SHELL) initEngine()
     }
 
     /**
@@ -162,6 +167,7 @@ class YtApp : Application(), ImageLoaderFactory {
     }
 
     fun initEngine() {
+        if (state.engine.value.ready) return
         if (!engineStarting.compareAndSet(false, true)) return
         appScope.launch {
             try {

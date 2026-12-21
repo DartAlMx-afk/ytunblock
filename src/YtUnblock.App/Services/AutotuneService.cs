@@ -122,6 +122,7 @@ public sealed class AutotuneService
         var results = new List<AutotuneResult>();
         var startedAt = Stopwatch.StartNew();
         var cancelled = false;
+        var timedOut = false;
 
         using var total = CancellationTokenSource.CreateLinkedTokenSource(ct);
         total.CancelAfter(TotalBudget);
@@ -130,7 +131,17 @@ public sealed class AutotuneService
         {
             for (var index = 0; index < strategies.Count; index++)
             {
-                total.Token.ThrowIfCancellationRequested();
+                if (ct.IsCancellationRequested)
+                {
+                    throw new OperationCanceledException(ct);
+                }
+
+                if (total.IsCancellationRequested)
+                {
+                    timedOut = true;
+                    break;
+                }
+
                 var strategy = strategies[index];
 
                 if (strategy.IsKnownBad)
@@ -151,8 +162,9 @@ public sealed class AutotuneService
                     continue;
                 }
 
-                if (TimeSpan.FromMinutes(8) - startedAt.Elapsed < TimeSpan.FromSeconds(10))
+                if (TotalBudget - startedAt.Elapsed < TimeSpan.FromSeconds(10))
                 {
+                    timedOut = true;
                     progress.Report(new AutotuneStepProgress(index, ProbeStepState.Skipped, "время вышло"));
                     results.Add(new AutotuneResult
                     {
@@ -176,91 +188,119 @@ public sealed class AutotuneService
 
                 try
                 {
-                    await _winws.StartAsync(candidate, perStrategy.Token).ConfigureAwait(false);
+                    try
+                    {
+                        await _winws.StartAsync(candidate, perStrategy.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        _log.Warn($"Autotune start failed for {strategy.Id}: {ex.Message}");
+                    }
+
+                    if (_winws.Status != WinwsStatus.On)
+                    {
+                        var reason = _winws.Status == WinwsStatus.Paused ? "обход остановлен" : "не запустилась";
+                        _log.Info($"AUTOTUNE | {strategy.Id} | {reason} | 0/3 | 0.00 MB/s | FAIL");
+                        progress.Report(new AutotuneStepProgress(index, ProbeStepState.Failed, reason));
+                        results.Add(FailedResult(strategy, reason));
+                        await SafeStopAsync().ConfigureAwait(false);
+                        continue;
+                    }
+
+                    // Nodes marked dead under the previous strategy must not poison this check.
+                    _resetEndpointHealth?.Invoke();
+
+                    var (ok, successes, mbps, videoMbps, speedSource, detail) = await EvaluateAsync(proxyPort, perStrategy.Token)
+                        .ConfigureAwait(false);
+
+                    _log.Info(
+                        $"AUTOTUNE | {strategy.Id} | {successes}/{QuickAttempts} | {mbps:0.00} MB/s | " +
+                        $"video {(videoMbps > 0 ? $"{videoMbps:0.00} MB/s" : "n/a")} | {(ok ? "OK" : "FAIL")} | {detail}");
+
+                    var result = new AutotuneResult
+                    {
+                        StrategyId = strategy.Id,
+                        StrategyName = strategy.Name,
+                        Ok = ok,
+                        Successes = successes,
+                        PreviewMBps = Math.Round(mbps, 3),
+                        VideoMBps = Math.Round(videoMbps, 3),
+                        SpeedSource = speedSource,
+                        Detail = detail,
+                        MeasuredAt = DateTimeOffset.Now
+                    };
+                    results.Add(result);
+
+                    if (!ok)
+                    {
+                        progress.Report(new AutotuneStepProgress(
+                            index,
+                            ProbeStepState.Failed,
+                            detail,
+                            mbps,
+                            successes));
+                        await SafeStopAsync().ConfigureAwait(false);
+                        continue;
+                    }
+
+                    progress.Report(new AutotuneStepProgress(
+                        index,
+                        ProbeStepState.Ok,
+                        detail,
+                        videoMbps > 0 ? videoMbps : mbps,
+                        successes));
+
+                    if (best is null
+                        || IsBetter(result, best.Value.Mbps, best.Value.Successes, best.Value.HasVideo))
+                    {
+                        best = (strategy, result.RankingSpeedMBps, successes, result.VideoMBps > 0);
+                    }
+
+                    await SafeStopAsync().ConfigureAwait(false);
                 }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested || total.IsCancellationRequested)
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
                     throw;
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (perStrategy.IsCancellationRequested && !total.IsCancellationRequested)
                 {
-                    _log.Info($"AUTOTUNE | {strategy.Id} | start timeout | 0/3 | 0.00 MB/s | FAIL");
-                    progress.Report(new AutotuneStepProgress(index, ProbeStepState.Failed, "не запустилась"));
-                    results.Add(FailedResult(strategy, "не запустилась (таймаут)"));
-                    await SafeStopAsync().ConfigureAwait(false);
-                    continue;
-                }
-                catch (Exception ex)
-                {
-                    _log.Warn($"Autotune start failed for {strategy.Id}: {ex.Message}");
-                }
-
-                if (_winws.Status != WinwsStatus.On)
-                {
-                    var reason = _winws.Status == WinwsStatus.Paused ? "обход остановлен" : "не запустилась";
+                    // The 45 s per-strategy budget expired. This is a failed candidate,
+                    // not a user cancellation: remember it and move on to the next one.
+                    var reason = _winws.Status == WinwsStatus.On ? "таймаут проверки (45 с)" : "не запустилась (таймаут)";
                     _log.Info($"AUTOTUNE | {strategy.Id} | {reason} | 0/3 | 0.00 MB/s | FAIL");
                     progress.Report(new AutotuneStepProgress(index, ProbeStepState.Failed, reason));
                     results.Add(FailedResult(strategy, reason));
                     await SafeStopAsync().ConfigureAwait(false);
                     continue;
                 }
-
-                // Nodes marked dead under the previous strategy must not poison this check.
-                _resetEndpointHealth?.Invoke();
-
-                var (ok, successes, mbps, videoMbps, speedSource, detail) = await EvaluateAsync(proxyPort, perStrategy.Token)
-                    .ConfigureAwait(false);
-
-                _log.Info(
-                    $"AUTOTUNE | {strategy.Id} | {successes}/{QuickAttempts} | {mbps:0.00} MB/s | " +
-                    $"video {(videoMbps > 0 ? $"{videoMbps:0.00} MB/s" : "n/a")} | {(ok ? "OK" : "FAIL")} | {detail}");
-
-                var result = new AutotuneResult
+                catch (OperationCanceledException)
                 {
-                    StrategyId = strategy.Id,
-                    StrategyName = strategy.Name,
-                    Ok = ok,
-                    Successes = successes,
-                    PreviewMBps = Math.Round(mbps, 3),
-                    VideoMBps = Math.Round(videoMbps, 3),
-                    SpeedSource = speedSource,
-                    Detail = detail,
-                    MeasuredAt = DateTimeOffset.Now
-                };
-                results.Add(result);
-
-                if (!ok)
+                    throw;
+                }
+                catch (Exception ex)
                 {
-                    progress.Report(new AutotuneStepProgress(
-                        index,
-                        ProbeStepState.Failed,
-                        detail,
-                        mbps,
-                        successes));
+                    _log.Warn($"Autotune strategy {strategy.Id} failed: {ex.GetType().Name}: {ex.Message}");
+                    progress.Report(new AutotuneStepProgress(index, ProbeStepState.Failed, "ошибка проверки"));
+                    results.Add(FailedResult(strategy, $"ошибка проверки: {ex.GetType().Name}"));
                     await SafeStopAsync().ConfigureAwait(false);
                     continue;
                 }
-
-                progress.Report(new AutotuneStepProgress(
-                    index,
-                    ProbeStepState.Ok,
-                    detail,
-                    videoMbps > 0 ? videoMbps : mbps,
-                    successes));
-
-                if (best is null
-                    || IsBetter(result, best.Value.Mbps, best.Value.Successes, best.Value.HasVideo))
-                {
-                    best = (strategy, result.RankingSpeedMBps, successes, result.VideoMBps > 0);
-                }
-
-                await SafeStopAsync().ConfigureAwait(false);
             }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            _log.Info("Autotune cancelled by user");
+            cancelled = true;
         }
         catch (OperationCanceledException)
         {
-            _log.Info("Autotune cancelled");
-            cancelled = true;
+            // Total budget expired (or an internal timeout surfaced): not a user cancel.
+            _log.Warn("Autotune stopped: total time budget expired");
+            timedOut = true;
         }
         finally
         {
@@ -291,7 +331,9 @@ public sealed class AutotuneService
                 null,
                 0,
                 0,
-                "Ни один обход не открыл YouTube. Проверьте подключение и попробуйте снова.");
+                timedOut
+                    ? "Время автоподбора вышло — подходящий обход не найден. Попробуйте снова."
+                    : "Ни один обход не открыл YouTube. Проверьте подключение и попробуйте снова.");
         }
 
         var winner = baseSettings.Clone();
@@ -301,33 +343,49 @@ public sealed class AutotuneService
         _resetEndpointHealth?.Invoke();
         await SafeStartAsync(winner).ConfigureAwait(false);
 
-        if (_winws.Status == WinwsStatus.On)
+        if (_winws.Status != WinwsStatus.On)
         {
-            var finalArgs = BypassArgumentBuilder.ApplyFilterToString(winner.StrategyArgs, winner.BypassFilter);
-            var bestResult = results.FirstOrDefault(result =>
-                string.Equals(result.StrategyId, best.Value.Strategy.Id, StringComparison.OrdinalIgnoreCase));
-            var videoSpeed = bestResult is { VideoMBps: > 0 } ? bestResult.VideoMBps : (double?)null;
-
-            _profiles.Save(new AutotuneProfile
+            _log.Warn(
+                $"Autotune winner {best.Value.Strategy.Id} did not start: " +
+                $"{_winws.Status} | {_winws.StatusDetail}. Profile is not saved.");
+            if (wasOn && RestoreOnCancel)
             {
-                Fingerprint = network.Fingerprint,
-                Network = network.Label,
-                StrategyId = best.Value.Strategy.Id,
-                // BUG-17: store what winws actually received, not the template.
-                StrategyArgs = finalArgs,
-                TemplateArgs = best.Value.Strategy.Args,
-                Filter = winner.BypassFilter,
-                SpeedMBps = Math.Round(best.Value.Mbps, 2),
-                VideoSpeed = videoSpeed is null ? null : Math.Round(videoSpeed.Value, 2),
-                VideoSpeedNote = videoSpeed is null
-                    ? "Видеопоток не измерен: прямой googlevideo отвечает 403 (SABR), yt-dlp не дал скорость за 3 с. Ранжирование по числу успехов."
-                    : $"Замер видео через yt-dlp/720p: {videoSpeed.Value:0.00} МБ/с.",
-                Successes = best.Value.Successes,
-                MeasuredAt = DateTimeOffset.Now,
-                CatalogVersion = CatalogVersion(),
-                Results = results
-            });
+                _resetEndpointHealth?.Invoke();
+                await SafeStartAsync(original).ConfigureAwait(false);
+            }
+
+            return new AutotuneOutcome(
+                false,
+                null,
+                0,
+                0,
+                $"Лучшая стратегия «{best.Value.Strategy.Name}» не запустилась. Профиль не сохранён.");
         }
+
+        var finalArgs = BypassArgumentBuilder.ApplyFilterToString(winner.StrategyArgs, winner.BypassFilter);
+        var bestResult = results.FirstOrDefault(result =>
+            string.Equals(result.StrategyId, best.Value.Strategy.Id, StringComparison.OrdinalIgnoreCase));
+        var videoSpeed = bestResult is { VideoMBps: > 0 } ? bestResult.VideoMBps : (double?)null;
+
+        _profiles.Save(new AutotuneProfile
+        {
+            Fingerprint = network.Fingerprint,
+            Network = network.Label,
+            StrategyId = best.Value.Strategy.Id,
+            // BUG-17: store what winws actually received, not the template.
+            StrategyArgs = finalArgs,
+            TemplateArgs = best.Value.Strategy.Args,
+            Filter = winner.BypassFilter,
+            SpeedMBps = Math.Round(best.Value.Mbps, 2),
+            VideoSpeed = videoSpeed is null ? null : Math.Round(videoSpeed.Value, 2),
+            VideoSpeedNote = videoSpeed is null
+                ? "Видеопоток не измерен: прямой googlevideo отвечает 403 (SABR), yt-dlp не дал скорость за 3 с. Ранжирование по числу успехов."
+                : $"Замер видео через yt-dlp/720p: {videoSpeed.Value:0.00} МБ/с.",
+            Successes = best.Value.Successes,
+            MeasuredAt = DateTimeOffset.Now,
+            CatalogVersion = CatalogVersion(),
+            Results = results
+        });
 
         _log.Info(
             $"Autotune winner: {best.Value.Strategy.Id} ({best.Value.Strategy.Name}), " +

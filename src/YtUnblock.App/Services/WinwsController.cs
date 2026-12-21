@@ -29,6 +29,10 @@ public sealed class WinwsController : IDisposable
     private readonly AppLogger _log;
     private readonly ServiceClient _service;
     private readonly object _gate = new();
+    // Serialises Initialize/Start/Stop so concurrent UI, timer, monitor and
+    // autotune calls cannot interleave service transitions or overwrite the
+    // fingerprint of a different strategy. Refresh only takes it when free.
+    private readonly SemaphoreSlim _opLock = new(1, 1);
     private readonly Queue<string> _stderrTail = new();
     private Process? _process;
     private int _processId;
@@ -129,6 +133,27 @@ public sealed class WinwsController : IDisposable
         TimeSpan? readinessTimeout = null,
         CancellationToken ct = default)
     {
+        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await InitializeCoreAsync(settings, readinessTimeout, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _opLock.Release();
+        }
+    }
+
+    private async Task<bool> InitializeCoreAsync(
+        AppSettings settings,
+        TimeSpan? readinessTimeout,
+        CancellationToken ct)
+    {
+        if (_disposed)
+        {
+            return false;
+        }
+
         var ping = await _service.PingAsync(ct).ConfigureAwait(false);
         if (!ping.Available)
         {
@@ -160,41 +185,54 @@ public sealed class WinwsController : IDisposable
 
         if (status.Available)
         {
-            if (status.IsRunning)
+            var wasRunning = status.IsRunning;
+            if (wasRunning)
             {
                 // The service boots winws from its own service-settings.json, which
                 // normally uses the hostlist template. A port-filter profile cannot be
                 // verified over IPC, so it is always re-applied once per app launch.
                 var desired = Fingerprint(settings);
+                var desiredArgs = BypassArgumentBuilder.ApplyFilterToString(settings.StrategyArgs, settings.BypassFilter);
                 var idMatches = string.Equals(status.StrategyId, settings.StrategyId, StringComparison.OrdinalIgnoreCase);
+                var argsMatch = ArgsMatch(status, desiredArgs);
                 var filterNeedsRestart = BypassArgumentBuilder.IsPortsMode(settings.BypassFilter);
                 var fingerprintMatches =
                     string.Equals(settings.ActiveBypassFingerprint, desired, StringComparison.OrdinalIgnoreCase);
 
-                if (!idMatches || !fingerprintMatches || filterNeedsRestart)
+                if (!idMatches || !argsMatch || !fingerprintMatches || filterNeedsRestart)
                 {
                     _log.Info(
                         $"Service runs strategy {status.StrategyId}; app wants {settings.StrategyId}/{settings.BypassFilter}; " +
+                        $"args {(argsMatch ? "match" : "differ")}, " +
                         $"fingerprint {(fingerprintMatches ? "matches" : "differs")} -> restarting the bypass");
                     var stopped = await _service.StopAsync(ct).ConfigureAwait(false);
                     status = stopped.Available
-                        ? await _service.StartAsync(
-                                settings.StrategyId,
-                                BypassArgumentBuilder.ApplyFilterToString(settings.StrategyArgs, settings.BypassFilter),
-                                ct).ConfigureAwait(false)
+                        ? await _service.StartAsync(settings.StrategyId, desiredArgs, ct).ConfigureAwait(false)
                         : stopped;
-                    if (status.IsRunning)
+                }
+
+                ApplyServiceResult(status, trackStarted: false);
+                if (status.IsRunning)
+                {
+                    if (StrategyMatches(status, settings.StrategyId, desiredArgs))
                     {
                         _activeFingerprint = desired;
                     }
-                }
-                else
-                {
-                    _activeFingerprint = desired;
+                    else
+                    {
+                        _activeFingerprint = "";
+                        _log.Warn(
+                            $"Service ignored the requested strategy: asked {settings.StrategyId}, " +
+                            $"running {status.StrategyId}; args {(ArgsMatch(status, desiredArgs) ? "match" : "differ")}");
+                        SetStatus(WinwsStatus.Error, MismatchDetail(status, settings.StrategyId));
+                    }
                 }
             }
+            else
+            {
+                ApplyServiceResult(status, trackStarted: false);
+            }
 
-            ApplyServiceResult(status, trackStarted: false);
             _log.Info(
                 $"Bypass service is available: state={status.State}, pid={status.Pid}, strategy={status.StrategyId}");
         }
@@ -211,17 +249,23 @@ public sealed class WinwsController : IDisposable
     /// <summary>
     /// Cheap status poll (used every few seconds by the shell). Keeps the UI honest
     /// when the service watchdog restarts winws or pauses after repeated crashes
-    /// (BUG-09); no-op when state and message did not change.
+    /// (BUG-09); no-op when state and message did not change. Skipped while a
+    /// Start/Stop/Initialize operation is in flight so it cannot paint stale state.
     /// </summary>
     public async Task RefreshStatusAsync(CancellationToken ct = default)
     {
-        if (!_serviceAvailable)
+        if (!_serviceAvailable || !await _opLock.WaitAsync(0).ConfigureAwait(false))
         {
             return;
         }
 
         try
         {
+            if (!_serviceAvailable)
+            {
+                return;
+            }
+
             var status = await _service.GetStatusAsync(ct).ConfigureAwait(false);
             if (!status.Available)
             {
@@ -240,10 +284,58 @@ public sealed class WinwsController : IDisposable
         {
             _log.Warn($"Status refresh failed: {ex.GetType().Name}: {ex.Message}");
         }
+        finally
+        {
+            _opLock.Release();
+        }
     }
 
     public async Task StartAsync(AppSettings settings, CancellationToken ct = default)
-    {        var desired = Fingerprint(settings);
+    {
+        await _opLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await StartCoreAsync(settings, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _opLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Compares the argument line reported by the service with the one the app
+    /// sent. An empty reported value means an older service without the field:
+    /// nothing to compare, keep the id-only check.
+    /// </summary>
+    private static bool ArgsMatch(ServiceResult result, string? expectedArgs) =>
+        expectedArgs is null
+        || string.IsNullOrWhiteSpace(result.StrategyArgs)
+        || string.Equals(result.StrategyArgs.Trim(), expectedArgs.Trim(), StringComparison.OrdinalIgnoreCase);
+
+    private static bool StrategyMatches(ServiceResult result, string strategyId, string? expectedArgs = null) =>
+        (string.IsNullOrWhiteSpace(result.StrategyId)
+         || string.Equals(result.StrategyId, strategyId, StringComparison.OrdinalIgnoreCase))
+        && ArgsMatch(result, expectedArgs);
+
+    private static string MismatchDetail(ServiceResult result, string strategyId)
+    {
+        var idDiffers = !string.IsNullOrWhiteSpace(result.StrategyId)
+                        && !string.Equals(result.StrategyId, strategyId, StringComparison.OrdinalIgnoreCase);
+        return idDiffers
+            ? $"Служба запущена с другой стратегией: {result.StrategyId}"
+            : "Служба запущена с другими аргументами стратегии";
+    }
+
+    private async Task StartCoreAsync(AppSettings settings, CancellationToken ct)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        var desired = Fingerprint(settings);
+        var desiredArgs = BypassArgumentBuilder.ApplyFilterToString(settings.StrategyArgs, settings.BypassFilter);
 
         if (Status is WinwsStatus.On or WinwsStatus.Starting)
         {
@@ -254,40 +346,106 @@ public sealed class WinwsController : IDisposable
             }
 
             _log.Info($"Bypass arguments changed ({_activeFingerprint} -> {desired}); restarting");
-            await StopAsync().ConfigureAwait(false);
+            await StopCoreAsync().ConfigureAwait(false);
         }
 
         _activeFingerprint = "";
         if (_serviceAvailable)
         {
-            ServiceResult result;
+            ServiceResult? existing = null;
             try
             {
-                result = await _service.StartAsync(
-                        settings.StrategyId,
-                        BypassArgumentBuilder.ApplyFilterToString(settings.StrategyArgs, settings.BypassFilter),
-                        ct)
-                    .ConfigureAwait(false);
+                existing = await _service.GetStatusAsync(ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 throw;
             }
-
-            if (result.Available)
+            catch (Exception ex)
             {
-                _log.Info($"Service start: state={result.State}, pid={result.Pid}, {result.Message}");
-                ApplyServiceResult(result, trackStarted: true);
-                if (result.IsRunning)
-                {
-                    _activeFingerprint = desired;
-                }
-
-                return;
+                _log.Warn($"Service status before start failed: {ex.GetType().Name}: {ex.Message}");
             }
 
-            _serviceAvailable = false;
-            _log.Warn($"Service became unavailable during start: {result.Message} Falling back to local winws.");
+            // The service may already be running a strategy it will not replace
+            // on a new start request; stop it first when it runs something else
+            // (different strategy id or different argument line).
+            if (existing is { Available: true, IsRunning: true }
+                && !StrategyMatches(existing, settings.StrategyId, desiredArgs))
+            {
+                _log.Info(
+                    $"Service already runs {existing.StrategyId} " +
+                    $"(args {(ArgsMatch(existing, desiredArgs) ? "match" : "differ")}); " +
+                    $"stopping before starting {settings.StrategyId}");
+                var preStop = await _service.StopAsync(ct).ConfigureAwait(false);
+                if (!preStop.Available)
+                {
+                    _serviceAvailable = false;
+                    _log.Warn($"Service became unavailable during pre-start stop: {preStop.Message}");
+                }
+            }
+
+            if (_serviceAvailable)
+            {
+                ServiceResult result;
+                try
+                {
+                    result = await _service.StartAsync(settings.StrategyId, desiredArgs, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+
+                // If the reply reports another strategy or another argument line
+                // than requested, force stop + start once and verify the result.
+                if (result.Available && result.IsRunning && !StrategyMatches(result, settings.StrategyId, desiredArgs))
+                {
+                    _log.Warn(
+                        $"Service kept running {result.StrategyId} with " +
+                        $"{(ArgsMatch(result, desiredArgs) ? "matching" : "different")} args instead of {settings.StrategyId}; " +
+                        "forcing stop+start");
+                    var forcedStop = await _service.StopAsync(ct).ConfigureAwait(false);
+                    if (forcedStop.Available)
+                    {
+                        result = await _service.StartAsync(settings.StrategyId, desiredArgs, ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        result = forcedStop;
+                        _serviceAvailable = false;
+                    }
+                }
+
+                if (result.Available)
+                {
+                    _log.Info($"Service start: state={result.State}, pid={result.Pid}, {result.Message}");
+                    ApplyServiceResult(result, trackStarted: true);
+                    if (result.IsRunning || result.IsStarting)
+                    {
+                        if (StrategyMatches(result, settings.StrategyId, desiredArgs))
+                        {
+                            _activeFingerprint = desired;
+                        }
+                        else
+                        {
+                            _activeFingerprint = "";
+                            _log.Warn(
+                                $"Service ignored the requested strategy: asked {settings.StrategyId}, " +
+                                $"running {result.StrategyId}; args {(ArgsMatch(result, desiredArgs) ? "match" : "differ")}");
+                            SetStatus(WinwsStatus.Error, MismatchDetail(result, settings.StrategyId));
+                        }
+                    }
+                    else
+                    {
+                        _activeFingerprint = "";
+                    }
+
+                    return;
+                }
+
+                _serviceAvailable = false;
+                _log.Warn($"Service became unavailable during start: {result.Message} Falling back to local winws.");
+            }
         }
 
         await StartLocalAsync(settings, serviceUnavailable: true, ct).ConfigureAwait(false);
@@ -420,7 +578,16 @@ public sealed class WinwsController : IDisposable
         _log.Info($"winws started, PID {started!.Id}");
 
         // Give WinDivert a moment to bind; a process that dies here is a hard failure.
-        await Task.Delay(2000, ct).ConfigureAwait(false);
+        try
+        {
+            await Task.Delay(2000, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // A cancelled start must not leave an untracked winws behind.
+            await StopLocalAsync().ConfigureAwait(false);
+            throw;
+        }
 
         bool exited;
         int exitCode = 0;
@@ -456,6 +623,19 @@ public sealed class WinwsController : IDisposable
     }
 
     public async Task StopAsync()
+    {
+        await _opLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await StopCoreAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _opLock.Release();
+        }
+    }
+
+    private async Task StopCoreAsync()
     {
         if (_serviceAvailable)
         {
@@ -504,6 +684,7 @@ public sealed class WinwsController : IDisposable
             {
                 _process = null;
                 _processId = 0;
+                _stopping = false;
             }
 
             _startedViaService = false;
@@ -539,6 +720,7 @@ public sealed class WinwsController : IDisposable
             {
                 _process = null;
                 _processId = 0;
+                _stopping = false;
             }
 
             _startedViaService = false;
@@ -744,20 +926,23 @@ public sealed class WinwsController : IDisposable
 
     private void OnOwnedProcessExited(object? sender, EventArgs e)
     {
-        if (_stopping)
-        {
-            return;
-        }
-
-        var pid = ProcessId;
-        var hint = TakeStderrHint();
-        _log.Warn($"winws PID {pid} exited unexpectedly. {hint}");
-
+        int pid;
         lock (_gate)
         {
+            // Ignore exits of a process we already stopped or replaced.
+            if (_stopping || !ReferenceEquals(_process, sender))
+            {
+                return;
+            }
+
+            pid = _processId;
             _process = null;
             _processId = 0;
+            _activeFingerprint = "";
         }
+
+        var hint = TakeStderrHint();
+        _log.Warn($"winws PID {pid} exited unexpectedly. {hint}");
 
         SetStatus(
             WinwsStatus.Error,

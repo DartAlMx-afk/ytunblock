@@ -216,6 +216,7 @@ public sealed class AutotuneProfileStore
         catch (Exception ex)
         {
             _log.Warn($"Autotune profile could not be read: {ex.GetType().Name}: {ex.Message}");
+            TryMoveBrokenFile(path);
             return null;
         }
     }
@@ -226,12 +227,33 @@ public sealed class AutotuneProfileStore
         {
             Directory.CreateDirectory(DirectoryPath);
             var path = PathFor(profile.Fingerprint);
-            File.WriteAllText(path, JsonSerializer.Serialize(profile, JsonOptions));
+            var temp = path + ".tmp";
+            File.WriteAllText(temp, JsonSerializer.Serialize(profile, JsonOptions));
+            File.Move(temp, path, overwrite: true);
             _log.Info($"Autotune profile saved: {path}");
         }
         catch (Exception ex)
         {
             _log.Error("Failed to save the autotune profile", ex);
+        }
+    }
+
+    private void TryMoveBrokenFile(string path)
+    {
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return;
+            }
+
+            var backup = path + ".bak";
+            File.Move(path, backup, overwrite: true);
+            _log.Warn($"Broken autotune profile moved to {backup}");
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"Could not move broken autotune profile: {ex.Message}");
         }
     }
 }

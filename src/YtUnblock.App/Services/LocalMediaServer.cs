@@ -12,6 +12,11 @@ namespace YtUnblock.App.Services;
 /// </summary>
 public sealed class LocalMediaServer : IDisposable
 {
+    private const int RequestTimeoutSeconds = 15;
+    private const int MaxHeaderLineChars = 8192;
+    private const int MaxHeaderLines = 100;
+    private const int MaxRequestHeaderBytes = 32 * 1024;
+
     private readonly AppLogger _log;
     private readonly Func<string, DownloadItem?> _resolve;
     private readonly string _root;
@@ -121,17 +126,38 @@ public sealed class LocalMediaServer : IDisposable
             client.ReceiveTimeout = 15000;
             client.SendTimeout = 30000;
 
+            NetworkStream? stream = null;
             try
             {
-                using var stream = client.GetStream();
+                stream = client.GetStream();
                 using var reader = new StreamReader(stream, Encoding.ASCII, false, 2048, leaveOpen: true);
+                var lines = new LineReader(reader, MaxHeaderLineChars);
 
-                var requestLine = await reader.ReadLineAsync(ct).ConfigureAwait(false);
-                if (string.IsNullOrWhiteSpace(requestLine))
+                // The header read has its own 15 s budget; the body stream below
+                // uses the server token so long media downloads are not cut off.
+                using var requestCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                requestCts.CancelAfter(TimeSpan.FromSeconds(RequestTimeoutSeconds));
+
+                var requestLineResult = await lines.ReadLineAsync(requestCts.Token).ConfigureAwait(false);
+                if (requestLineResult.Status == LineReadStatus.TooLong)
+                {
+                    await WriteTextAsync(
+                        stream,
+                        431,
+                        "Request Header Fields Too Large",
+                        "text/plain; charset=utf-8",
+                        "Request line too long",
+                        ct).ConfigureAwait(false);
+                    return;
+                }
+
+                if (requestLineResult.Status == LineReadStatus.Eof
+                    || string.IsNullOrWhiteSpace(requestLineResult.Line))
                 {
                     return;
                 }
 
+                var requestLine = requestLineResult.Line;
                 var parts = requestLine.Split(' ', StringSplitOptions.RemoveEmptyEntries);
                 if (parts.Length < 2)
                 {
@@ -143,18 +169,59 @@ public sealed class LocalMediaServer : IDisposable
                 var method = parts[0].ToUpperInvariant();
                 var target = parts[1];
                 var rangeHeader = "";
+                var totalHeaderChars = requestLine.Length + 2;
+                var headerLines = 0;
 
                 while (true)
                 {
-                    var headerLine = await reader.ReadLineAsync(ct).ConfigureAwait(false);
-                    if (string.IsNullOrEmpty(headerLine))
+                    if (totalHeaderChars >= MaxRequestHeaderBytes || headerLines >= MaxHeaderLines)
+                    {
+                        await WriteTextAsync(
+                            stream,
+                            431,
+                            "Request Header Fields Too Large",
+                            "text/plain; charset=utf-8",
+                            "Too many headers",
+                            ct).ConfigureAwait(false);
+                        return;
+                    }
+
+                    var headerResult = await lines.ReadLineAsync(requestCts.Token).ConfigureAwait(false);
+                    if (headerResult.Status == LineReadStatus.TooLong)
+                    {
+                        await WriteTextAsync(
+                            stream,
+                            431,
+                            "Request Header Fields Too Large",
+                            "text/plain; charset=utf-8",
+                            "Header line too long",
+                            ct).ConfigureAwait(false);
+                        return;
+                    }
+
+                    if (headerResult.Status == LineReadStatus.Eof)
                     {
                         break;
                     }
 
-                    if (headerLine.Length > 8192)
+                    var headerLine = headerResult.Line;
+                    if (headerLine.Length == 0)
                     {
                         break;
+                    }
+
+                    headerLines++;
+                    totalHeaderChars += headerLine.Length + 2;
+                    if (totalHeaderChars > MaxRequestHeaderBytes)
+                    {
+                        await WriteTextAsync(
+                            stream,
+                            431,
+                            "Request Header Fields Too Large",
+                            "text/plain; charset=utf-8",
+                            "Headers too large",
+                            ct).ConfigureAwait(false);
+                        return;
                     }
 
                     if (headerLine.StartsWith("Range:", StringComparison.OrdinalIgnoreCase))
@@ -195,6 +262,28 @@ public sealed class LocalMediaServer : IDisposable
                 await WriteTextAsync(stream, 404, "Not Found", "text/plain; charset=utf-8", "Not found", ct)
                     .ConfigureAwait(false);
             }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                // Request headers were not completed within the read timeout.
+                if (stream is not null)
+                {
+                    try
+                    {
+                        using var shortCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                        await WriteTextAsync(
+                            stream,
+                            408,
+                            "Request Timeout",
+                            "text/plain; charset=utf-8",
+                            "Request timeout",
+                            shortCts.Token).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // The client is already gone.
+                    }
+                }
+            }
             catch (OperationCanceledException)
             {
                 // app is shutting down
@@ -202,6 +291,62 @@ public sealed class LocalMediaServer : IDisposable
             catch (Exception ex)
             {
                 _log.Warn($"Local media request failed: {ex.GetType().Name}: {ex.Message}");
+            }
+        }
+    }
+
+    private enum LineReadStatus
+    {
+        Ok,
+        Eof,
+        TooLong
+    }
+
+    /// <summary>Reads CRLF/LF lines with a hard per-line character cap.</summary>
+    private sealed class LineReader(StreamReader reader, int maxLineChars)
+    {
+        private readonly char[] _buffer = new char[1024];
+        private int _pos;
+        private int _length;
+
+        public async Task<(LineReadStatus Status, string Line)> ReadLineAsync(CancellationToken ct)
+        {
+            var line = new StringBuilder();
+
+            while (true)
+            {
+                if (_pos >= _length)
+                {
+                    _length = await reader.ReadAsync(_buffer.AsMemory(), ct).ConfigureAwait(false);
+                    _pos = 0;
+                    if (_length <= 0)
+                    {
+                        return line.Length == 0
+                            ? (LineReadStatus.Eof, "")
+                            : (LineReadStatus.Ok, line.ToString());
+                    }
+                }
+
+                while (_pos < _length)
+                {
+                    var c = _buffer[_pos++];
+                    if (c == '\n')
+                    {
+                        if (line.Length > 0 && line[^1] == '\r')
+                        {
+                            line.Length--;
+                        }
+
+                        return (LineReadStatus.Ok, line.ToString());
+                    }
+
+                    if (line.Length >= maxLineChars)
+                    {
+                        return (LineReadStatus.TooLong, "");
+                    }
+
+                    line.Append(c);
+                }
             }
         }
     }

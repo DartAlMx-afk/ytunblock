@@ -2,12 +2,12 @@ package ru.ytunblock.app.web
 
 import android.content.Context
 import android.content.Intent
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Точка входа в standalone-туннель для гибридного WebView.
@@ -22,6 +22,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 object WebTunnelController {
 
     private const val TAG = "YtuWebTunnel"
+
+    /** Если сервис так и не ответил, busy не должен залипать навсегда. */
+    private const val BUSY_TIMEOUT_MS = 90_000L
 
     private val _httpPort = MutableStateFlow(0)
 
@@ -38,13 +41,23 @@ object WebTunnelController {
     /** Человекочитаемое состояние: «Запуск…», «Работает», «остановлен». */
     val status: StateFlow<String> = _status.asStateFlow()
 
-    /** Защита от повторных start() до того, как сервис сообщит результат. */
-    private val busy = AtomicBoolean(false)
+    private val lock = Any()
+    private var busy = false
+    private var busySince = 0L
 
     /** Идемпотентный запуск сервиса. */
     fun start(context: Context) {
-        if (_socksPort.value > 0) return
-        if (!busy.compareAndSet(false, true)) return
+        synchronized(lock) {
+            if (_socksPort.value > 0) return
+            val now = SystemClock.elapsedRealtime()
+            if (busy) {
+                val elapsed = now - busySince
+                if (elapsed < BUSY_TIMEOUT_MS) return
+                Log.w(TAG, "запуск завис на $elapsed мс — сбрасываем busy")
+            }
+            busy = true
+            busySince = now
+        }
 
         val app = context.applicationContext
         _status.value = "Запуск…"
@@ -55,8 +68,11 @@ object WebTunnelController {
             )
         } catch (t: Throwable) {
             Log.w(TAG, "не удалось запустить сервис: ${t.message}")
+            synchronized(lock) {
+                busy = false
+                busySince = 0
+            }
             _status.value = "Ошибка"
-            busy.set(false)
         }
     }
 
@@ -65,7 +81,14 @@ object WebTunnelController {
      * система запрещает запуск из фона, остаётся прямой stopService().
      */
     fun stop(context: Context) {
-        busy.set(false)
+        synchronized(lock) {
+            busy = false
+            busySince = 0
+        }
+        // Порты гасим сразу: пока идёт фоновая очистка, новый старт не должен
+        // принять старый мёртвый порт за рабочий.
+        _httpPort.value = 0
+        _socksPort.value = 0
         _status.value = "Остановка…"
         val app = context.applicationContext
         try {
@@ -90,16 +113,22 @@ object WebTunnelController {
     }
 
     internal fun onStarted(httpPort: Int, socksPort: Int) {
+        synchronized(lock) {
+            busy = false
+            busySince = 0
+        }
         _httpPort.value = httpPort
         _socksPort.value = socksPort
         _status.value = "Работает"
-        busy.set(false)
     }
 
     internal fun onStopped(status: String = "Выключено") {
+        synchronized(lock) {
+            busy = false
+            busySince = 0
+        }
         _httpPort.value = 0
         _socksPort.value = 0
         _status.value = status
-        busy.set(false)
     }
 }

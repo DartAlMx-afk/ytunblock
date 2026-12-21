@@ -1,7 +1,9 @@
 [CmdletBinding()]
 param(
     [switch]$RemoveLogs,
-    [switch]$KeepSettings
+    [switch]$KeepLogs,
+    [switch]$KeepSettings,
+    [switch]$KeepBundle
 )
 
 $ErrorActionPreference = 'Stop'
@@ -9,6 +11,7 @@ $ErrorActionPreference = 'Stop'
 $ServiceName = 'YtUnblockSvc'
 $Root = Join-Path $env:ProgramData 'YtUnblock'
 $ServiceDir = Join-Path $Root 'service'
+$BundleDir = Join-Path $Root 'bundle'
 $LogsDir = Join-Path $Root 'logs'
 $SettingsPath = Join-Path $Root 'service-settings.json'
 
@@ -72,12 +75,19 @@ if (Test-Path $ServiceDir) {
     Remove-Item -Path $ServiceDir -Recurse -Force
 }
 
+if ((Test-Path $BundleDir) -and -not $KeepBundle) {
+    Write-Host "Removing $BundleDir ..."
+    Remove-Item -Path $BundleDir -Recurse -Force
+}
+
 if ((Test-Path $SettingsPath) -and -not $KeepSettings) {
     Remove-Item -Path $SettingsPath -Force
     Write-Host "Removed $SettingsPath"
 }
 
-if ($RemoveLogs -and (Test-Path $LogsDir)) {
+# Logs are removed by default on uninstall; -KeepLogs preserves them and
+# -RemoveLogs stays accepted for backwards compatibility.
+if (-not $KeepLogs -and (Test-Path $LogsDir)) {
     Remove-Item -Path $LogsDir -Recurse -Force
     Write-Host "Removed $LogsDir"
 }

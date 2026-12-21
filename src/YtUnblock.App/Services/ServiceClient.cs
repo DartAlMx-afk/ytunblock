@@ -11,7 +11,8 @@ public sealed record ServiceResult(
     string State,
     int? Pid,
     string StrategyId,
-    string Message)
+    string Message,
+    string StrategyArgs = "")
 {
     public bool IsRunning => Available && string.Equals(State, "running", StringComparison.OrdinalIgnoreCase);
 
@@ -42,8 +43,14 @@ public sealed class ServiceClient
 
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan ControlRequestTimeout = TimeSpan.FromSeconds(6);
+    private const int PipeCacheMs = 2000;
 
     private readonly AppLogger _log;
+    private readonly object _pipeCacheGate = new();
+    private bool _pipeCacheValid;
+    private bool _pipeCacheValue;
+    private long _pipeCacheAt;
 
     public ServiceClient(AppLogger log)
     {
@@ -65,7 +72,8 @@ public sealed class ServiceClient
     {
         var first = await SendAsync(
             new { cmd = "start", strategyId, strategyArgs },
-            ct).ConfigureAwait(false);
+            ct,
+            ControlRequestTimeout).ConfigureAwait(false);
 
         if (!first.Available || !first.IsStarting)
         {
@@ -89,7 +97,9 @@ public sealed class ServiceClient
 
     public async Task<ServiceResult> StopAsync(CancellationToken ct = default)
     {
-        var first = await SendAsync(new { cmd = "stop" }, ct).ConfigureAwait(false);
+        // Stopping winws may wait up to 3 s for the process to exit, so the
+        // stop command gets a longer budget than a status poll.
+        var first = await SendAsync(new { cmd = "stop" }, ct, ControlRequestTimeout).ConfigureAwait(false);
         if (!first.Available || !first.IsRunning)
         {
             return first;
@@ -110,18 +120,19 @@ public sealed class ServiceClient
         return last with { Message = "Служба не остановила обход за 10 секунд." };
     }
 
-    private async Task<ServiceResult> SendAsync(object request, CancellationToken ct)
+    private async Task<ServiceResult> SendAsync(object request, CancellationToken ct, TimeSpan? timeout = null)
     {
-        if (!PipeExists())
+        if (!PipeExistsCached())
         {
             return ServiceResult.Unavailable("Служба YtUnblock не установлена или остановлена.");
         }
 
+        var effectiveTimeout = timeout ?? RequestTimeout;
         for (var attempt = 0; attempt < 2; attempt++)
         {
             try
             {
-                return await SendOnceAsync(request, ct).ConfigureAwait(false);
+                return await SendOnceAsync(request, ct, effectiveTimeout).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -149,6 +160,7 @@ public sealed class ServiceClient
             }
             catch (FileNotFoundException)
             {
+                InvalidatePipeCache();
                 if (attempt == 1)
                 {
                     return ServiceResult.Unavailable("Служба YtUnblock не установлена.");
@@ -156,6 +168,7 @@ public sealed class ServiceClient
             }
             catch (IOException ex)
             {
+                InvalidatePipeCache();
                 if (attempt == 1)
                 {
                     _log.Warn($"IPC I/O failed: {ex.Message}");
@@ -192,8 +205,40 @@ public sealed class ServiceClient
     /// <summary>
     /// Avoids a 2 s ConnectAsync wait on every app launch when the service is
     /// simply not installed. If enumeration is unavailable, let the connect
-    /// attempt decide.
+    /// attempt decide. The result is cached briefly so polling does not
+    /// enumerate \\.\pipe\ on every request and recovers shortly after the
+    /// service appears or disappears.
     /// </summary>
+    private bool PipeExistsCached()
+    {
+        var now = Environment.TickCount64;
+        lock (_pipeCacheGate)
+        {
+            if (_pipeCacheValid && now - _pipeCacheAt < PipeCacheMs)
+            {
+                return _pipeCacheValue;
+            }
+        }
+
+        var exists = PipeExists();
+        lock (_pipeCacheGate)
+        {
+            _pipeCacheValid = true;
+            _pipeCacheValue = exists;
+            _pipeCacheAt = now;
+        }
+
+        return exists;
+    }
+
+    private void InvalidatePipeCache()
+    {
+        lock (_pipeCacheGate)
+        {
+            _pipeCacheValid = false;
+        }
+    }
+
     private static bool PipeExists()
     {
         const string pipeRoot = @"\\.\pipe\";
@@ -219,10 +264,10 @@ public sealed class ServiceClient
         }
     }
 
-    private async Task<ServiceResult> SendOnceAsync(object request, CancellationToken ct)
+    private async Task<ServiceResult> SendOnceAsync(object request, CancellationToken ct, TimeSpan timeoutBudget)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(RequestTimeout);
+        timeout.CancelAfter(timeoutBudget);
 
         using var pipe = new NamedPipeClientStream(
             ".",
@@ -230,7 +275,8 @@ public sealed class ServiceClient
             PipeDirection.InOut,
             PipeOptions.Asynchronous);
 
-        await pipe.ConnectAsync(2000, timeout.Token).ConfigureAwait(false);
+        var connectTimeoutMs = (int)Math.Clamp(timeoutBudget.TotalMilliseconds, 100, 2000);
+        await pipe.ConnectAsync(connectTimeoutMs, timeout.Token).ConfigureAwait(false);
 
         using var writer = new StreamWriter(pipe, Utf8NoBom, 4096, leaveOpen: true)
         {
@@ -261,7 +307,8 @@ public sealed class ServiceClient
             State: string.IsNullOrWhiteSpace(response.State) ? "offline" : response.State,
             Pid: response.Pid,
             StrategyId: response.StrategyId ?? "",
-            Message: response.Message ?? "");
+            Message: response.Message ?? "",
+            StrategyArgs: response.StrategyArgs ?? "");
     }
 
     private sealed class ServiceResponseDto
@@ -273,6 +320,8 @@ public sealed class ServiceClient
         public int? Pid { get; set; }
 
         public string? StrategyId { get; set; }
+
+        public string? StrategyArgs { get; set; }
 
         public string? Message { get; set; }
     }

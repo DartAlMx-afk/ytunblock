@@ -19,7 +19,9 @@ param(
     [string]$Version = '1.2.1',
     [string]$Configuration = 'Release',
     [string]$BundleSource = '',
-    [switch]$SkipPublish
+    [switch]$ReuseStagedBundle,
+    [switch]$SkipPublish,
+    [string]$OutputDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -29,8 +31,203 @@ $Repo = Split-Path -Parent $Here
 $Payload = Join-Path $Here 'payload'
 $AppPayload = Join-Path $Payload 'app'
 $BundlePayload = Join-Path $Payload 'bundle'
-$Dist = Join-Path $Here 'dist'
+$Dist = if ([string]::IsNullOrWhiteSpace($OutputDir)) { Join-Path $Here 'dist' } else { [System.IO.Path]::GetFullPath($OutputDir) }
 $MsiPath = Join-Path $Dist 'YtUnblock-Setup.msi'
+
+if ($Version -notmatch '^\d+\.\d+\.\d+$') {
+    throw "Version '$Version' must be a three-part numeric version like 1.2.1."
+}
+
+$HistoricalProductCodes = [ordered]@{
+    '1.2.1' = '5FEF9ADB-FC20-4C9E-AA9C-4F40E8D2A104'
+    '1.2.0' = '30840201-2F40-4D70-AA92-F38C48E9CC5D'
+    '1.1.2' = 'CE104D94-3A62-4982-87F5-8ECF9E2ECA9C'
+    '1.1.1' = '031A9E52-EACB-4FF1-AF49-305CB5A1CCDD'
+}
+
+function Get-ProductCodeForVersion([string]$TargetVersion) {
+    # 1.2.1 keeps the ProductCode it was released with. Every other version
+    # gets a deterministic RFC 4122 UUIDv5 derived from the UpgradeCode and the
+    # version string, so a new version can never reuse an old ProductCode and
+    # no manual GUID regeneration is required. verify.ps1 uses the same
+    # algorithm.
+    if ($HistoricalProductCodes.Contains($TargetVersion)) {
+        return $HistoricalProductCodes[$TargetVersion]
+    }
+
+    $namespace = [guid]'9BEAD1B7-090D-445C-B3CC-375064D2A46F'
+    $nsBytes = $namespace.ToByteArray()
+    $rfcBytes = [byte[]]@(
+        $nsBytes[3], $nsBytes[2], $nsBytes[1], $nsBytes[0],
+        $nsBytes[5], $nsBytes[4], $nsBytes[7], $nsBytes[6],
+        $nsBytes[8], $nsBytes[9], $nsBytes[10], $nsBytes[11],
+        $nsBytes[12], $nsBytes[13], $nsBytes[14], $nsBytes[15]
+    )
+    $nameBytes = [System.Text.Encoding]::UTF8.GetBytes('YtUnblock/' + $TargetVersion)
+    $data = New-Object byte[] ($rfcBytes.Length + $nameBytes.Length)
+    [Array]::Copy($rfcBytes, 0, $data, 0, $rfcBytes.Length)
+    [Array]::Copy($nameBytes, 0, $data, $rfcBytes.Length, $nameBytes.Length)
+
+    $sha1 = [System.Security.Cryptography.SHA1]::Create()
+    try {
+        $hash = $sha1.ComputeHash($data)
+    }
+    finally {
+        $sha1.Dispose()
+    }
+
+    $bytes = New-Object byte[] 16
+    [Array]::Copy($hash, 0, $bytes, 0, 16)
+    $bytes[6] = [byte](($bytes[6] -band 0x0F) -bor 0x50)
+    $bytes[8] = [byte](($bytes[8] -band 0x3F) -bor 0x80)
+    $hex = -join ($bytes | ForEach-Object { $_.ToString('X2') })
+    return ('{0}-{1}-{2}-{3}-{4}' -f $hex.Substring(0, 8), $hex.Substring(8, 4), $hex.Substring(12, 4), $hex.Substring(16, 4), $hex.Substring(20, 12))
+}
+
+$ProductCode = Get-ProductCodeForVersion -TargetVersion $Version
+foreach ($item in $HistoricalProductCodes.GetEnumerator()) {
+    if ($item.Key -ne $Version -and $item.Value -eq $ProductCode) {
+        throw ("Deterministic ProductCode for {0} collides with the {1} package code." -f $Version, $item.Key)
+    }
+}
+
+$DotNetExe = $null
+$dotnetCommand = Get-Command dotnet -ErrorAction SilentlyContinue
+if ($dotnetCommand) {
+    $DotNetExe = $dotnetCommand.Source
+}
+else {
+    foreach ($candidate in @(
+            (Join-Path $env:LOCALAPPDATA 'Microsoft\dotnet\dotnet.exe'),
+            (Join-Path $env:ProgramFiles 'dotnet\dotnet.exe'))) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            $DotNetExe = $candidate
+            break
+        }
+    }
+}
+
+$WixExe = $null
+$wixCommand = Get-Command wix -ErrorAction SilentlyContinue
+if ($wixCommand) {
+    $WixExe = $wixCommand.Source
+}
+else {
+    foreach ($candidate in @(
+            (Join-Path $env:USERPROFILE '.dotnet\tools\wix.exe'),
+            (Join-Path $env:ProgramFiles 'WiX Toolset v5.0\bin\wix.exe'))) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            $WixExe = $candidate
+            break
+        }
+    }
+}
+
+if (-not $SkipPublish -and [string]::IsNullOrWhiteSpace($DotNetExe)) {
+    throw 'dotnet SDK was not found in PATH or in the default install locations.'
+}
+if ([string]::IsNullOrWhiteSpace($WixExe)) {
+    throw 'wix.exe (WiX v5) was not found in PATH or in the default tool locations.'
+}
+if (-not (Get-Command wix -ErrorAction SilentlyContinue) -and -not $env:DOTNET_ROOT) {
+    $dotnetRootCandidate = Split-Path -Parent $DotNetExe
+    if ($dotnetRootCandidate -and (Test-Path -LiteralPath (Join-Path $dotnetRootCandidate 'shared'))) {
+        $env:DOTNET_ROOT = $dotnetRootCandidate
+    }
+}
+
+$DependenciesPath = Join-Path $Here 'dependencies.json'
+
+function Get-Dependency([string]$Key) {
+    if (-not (Test-Path -LiteralPath $DependenciesPath -PathType Leaf)) {
+        return $null
+    }
+    $deps = Get-Content -LiteralPath $DependenciesPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $property = $deps.PSObject.Properties[$Key]
+    if ($null -eq $property) {
+        return $null
+    }
+    return $property.Value
+}
+
+function Assert-BundledBinary {
+    param(
+        [string]$Key,
+        [string]$Path,
+        [long]$MinBytes
+    )
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw ("Bundled binary not found: {0}" -f $Path)
+    }
+
+    $item = Get-Item -LiteralPath $Path
+    $entry = Get-Dependency -Key $Key
+    $requiredBytes = $MinBytes
+    if ($null -ne $entry -and $entry.minBytes) {
+        $entryMin = [long]$entry.minBytes
+        if ($entryMin -gt $requiredBytes) {
+            $requiredBytes = $entryMin
+        }
+    }
+
+    if ($item.Length -lt $requiredBytes) {
+        throw ("{0} looks truncated: {1} bytes (expected at least {2})" -f $item.Name, $item.Length, $requiredBytes)
+    }
+
+    $sha256 = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    if ($null -ne $entry) {
+        if ($entry.sha256) {
+            $expected = ([string]$entry.sha256).ToUpperInvariant()
+            if ($sha256 -ne $expected) {
+                throw ("{0} SHA-256 mismatch: expected {1}, got {2}. If the tool was upgraded intentionally, update installer\dependencies.json." -f $item.Name, $expected, $sha256)
+            }
+        }
+        else {
+            Write-Host ("WARNING: dependencies.json has no sha256 for '{0}'; only size was verified." -f $Key) -ForegroundColor Yellow
+        }
+
+        if ($entry.productVersion) {
+            $expectedVersion = [string]$entry.productVersion
+            $info = $item.VersionInfo
+            $productVersion = [string]$info.ProductVersion
+            $fileVersion = [string]$info.FileVersion
+            # Some tools append environment details ("<version> on Python X"),
+            # so accept an exact FileVersion as well as ProductVersion equality
+            # or a ProductVersion that starts with the expected version.
+            $versionOk = ($productVersion -eq $expectedVersion) -or
+                ($fileVersion -eq $expectedVersion) -or
+                ($productVersion -match ('^' + [regex]::Escape($expectedVersion) + '(\s|$)'))
+            if (-not $versionOk) {
+                throw ("{0} version mismatch: expected '{1}', got ProductVersion '{2}' / FileVersion '{3}'." -f $item.Name, $expectedVersion, $productVersion, $fileVersion)
+            }
+        }
+
+        if ($entry.versionPrefix) {
+            # Tools without PE version resources (ffmpeg) are asked for their
+            # version banner instead.
+            $versionOutput = @(& $Path -hide_banner -version 2>&1)
+            $firstLine = if ($versionOutput.Count -gt 0) { [string]$versionOutput[0] } else { '' }
+            if (-not $firstLine.StartsWith([string]$entry.versionPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                throw ("{0} version banner mismatch: expected prefix '{1}', got '{2}'." -f $item.Name, $entry.versionPrefix, $firstLine)
+            }
+            Write-Host ("{0} version: {1}" -f $item.Name, $firstLine)
+        }
+    }
+    else {
+        Write-Host ("WARNING: no entry '{0}' in dependencies.json; only the minimum size was verified." -f $Key) -ForegroundColor Yellow
+    }
+
+    Write-Host ("{0}: {1:N1} MB, SHA-256 {2}" -f $item.Name, ($item.Length / 1MB), $sha256)
+}
+
+function Test-BundleJunkFile([System.IO.FileInfo]$File) {
+    $name = $File.Name
+    if ($name -match '(?i)\.(bak|backup)$') { return $true }
+    if ($name -match '(?i)-user\.txt$') { return $true }
+    if ($name -match '(?i)\.txt$' -and $File.Length -eq 0) { return $true }
+    return $false
+}
 
 function Invoke-Step([string]$Name, [scriptblock]$Action) {
     Write-Host ''
@@ -65,7 +262,7 @@ if (-not $SkipPublish) {
             Remove-Item -LiteralPath $AppPayload -Recurse -Force
         }
 
-        & dotnet publish (Join-Path $Repo 'src\YtUnblock.App\YtUnblock.App.csproj') `
+        & $DotNetExe publish (Join-Path $Repo 'src\YtUnblock.App\YtUnblock.App.csproj') `
             -c $Configuration -r win-x64 --self-contained true -p:PublishSingleFile=false `
             "-p:Version=$Version" -p:DebugType=None -p:DebugSymbols=false `
             -o $AppPayload --nologo
@@ -81,7 +278,7 @@ if (-not $SkipPublish) {
             Remove-Item -LiteralPath $serviceOut -Recurse -Force
         }
 
-        & dotnet publish (Join-Path $Repo 'src\YtUnblock.Service\YtUnblock.Service.csproj') `
+        & $DotNetExe publish (Join-Path $Repo 'src\YtUnblock.Service\YtUnblock.Service.csproj') `
             -c $Configuration -r win-x64 --self-contained true -p:PublishSingleFile=false `
             "-p:Version=$Version" -p:DebugType=None -p:DebugSymbols=false `
             -o $serviceOut --nologo
@@ -95,7 +292,7 @@ if (-not $SkipPublish) {
         # it over; this workaround is still required for self-contained builds.
         $portableOut = Join-Path $env:TEMP ('ytunblock-service-portable-' + [guid]::NewGuid().ToString('N'))
         try {
-            & dotnet publish (Join-Path $Repo 'src\YtUnblock.Service\YtUnblock.Service.csproj') `
+            & $DotNetExe publish (Join-Path $Repo 'src\YtUnblock.Service\YtUnblock.Service.csproj') `
                 -c $Configuration --self-contained false "-p:Version=$Version" `
                 -o $portableOut --nologo
             if ($LASTEXITCODE -ne 0) { throw 'dotnet publish (service, portable layout) failed.' }
@@ -198,11 +395,27 @@ Invoke-Step 'Verify app/service payload (self-contained + runtimes + deps.json)'
     Write-Host 'App and service payloads are self-contained, contain runtimes\win\lib and every deps.json asset, with no PDB files.'
 }
 
-Invoke-Step 'Stage installer helpers' {
+Invoke-Step 'Stage installer helpers and license files' {
     $setupDir = Join-Path $AppPayload 'setup'
     New-Item -ItemType Directory -Force -Path $setupDir | Out-Null
-    Copy-Item -LiteralPath (Join-Path $Here 'ca\service-ca.ps1') -Destination (Join-Path $setupDir 'service-ca.ps1') -Force
-    Copy-Item -LiteralPath (Join-Path $Here 'ca\webview2-prereq.ps1') -Destination (Join-Path $setupDir 'webview2-prereq.ps1') -Force
+    foreach ($scriptName in @('service-ca.ps1', 'webview2-prereq.ps1')) {
+        Copy-Item -LiteralPath (Join-Path $Here "ca\$scriptName") -Destination (Join-Path $setupDir $scriptName) -Force
+    }
+
+    # LICENSE and THIRD_PARTY_NOTICES.txt are installed with the application as
+    # [INSTALLDIR]\licenses\* by the existing payload\app\** File harvest.
+    $licensesDir = Join-Path $AppPayload 'licenses'
+    if (Test-Path -LiteralPath $licensesDir) {
+        Remove-Item -LiteralPath $licensesDir -Recurse -Force
+    }
+    New-Item -ItemType Directory -Force -Path $licensesDir | Out-Null
+    foreach ($licenseName in @('LICENSE', 'THIRD_PARTY_NOTICES.txt')) {
+        $source = Join-Path $Repo $licenseName
+        if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+            throw "Required license file is missing: $source"
+        }
+        Copy-Item -LiteralPath $source -Destination (Join-Path $licensesDir $licenseName) -Force
+    }
 }
 
 Invoke-Step 'Stage ffmpeg' {
@@ -215,13 +428,7 @@ Invoke-Step 'Stage ffmpeg' {
     New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
     $ffmpegDest = Join-Path $toolsDir 'ffmpeg.exe'
     Copy-Item -LiteralPath $ffmpegSource -Destination $ffmpegDest -Force
-
-    $size = (Get-Item -LiteralPath $ffmpegDest).Length
-    if ($size -lt 50MB) {
-        throw "ffmpeg.exe looks truncated: $size bytes (expected > 50 MB)"
-    }
-
-    Write-Host ("ffmpeg.exe staged: {0:N1} MB" -f ($size / 1MB))
+    Assert-BundledBinary -Key 'ffmpeg' -Path $ffmpegDest -MinBytes 50MB
 }
 
 Invoke-Step 'Stage WebView2 Evergreen Standalone Installer x64' {
@@ -234,89 +441,136 @@ Invoke-Step 'Stage WebView2 Evergreen Standalone Installer x64' {
     New-Item -ItemType Directory -Force -Path $prereqDir | Out-Null
     $webView2Dest = Join-Path $prereqDir 'MicrosoftEdgeWebView2RuntimeInstallerX64.exe'
     Copy-Item -LiteralPath $webView2Source -Destination $webView2Dest -Force
-
-    $size = (Get-Item -LiteralPath $webView2Dest).Length
-    if ($size -lt 100MB) {
-        throw "MicrosoftEdgeWebView2RuntimeInstallerX64.exe looks truncated: $size bytes (expected > 100 MB)"
-    }
-
-    Write-Host ("WebView2 Standalone Installer staged: {0:N1} MB" -f ($size / 1MB))
+    Assert-BundledBinary -Key 'webview2' -Path $webView2Dest -MinBytes 100MB
 }
 
 Invoke-Step 'Stage yt-dlp' {
     $ytDlpSource = Join-Path $Repo 'tools\yt-dlp.exe'
-    if (-not (Test-Path -LiteralPath $ytDlpSource)) {
+    if (-not (Test-Path -LiteralPath $ytDlpSource -PathType Leaf)) {
         throw "tools\yt-dlp.exe not found: $ytDlpSource"
     }
 
     $toolsDir = Join-Path $AppPayload 'tools'
     New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
-    Copy-Item -LiteralPath $ytDlpSource -Destination (Join-Path $toolsDir 'yt-dlp.exe') -Force
-
-    $size = (Get-Item -LiteralPath (Join-Path $toolsDir 'yt-dlp.exe')).Length
-    if ($size -lt 1MB) {
-        throw "yt-dlp.exe looks truncated: $size bytes"
-    }
-
-    Write-Host ("yt-dlp.exe staged: {0:N1} MB" -f ($size / 1MB))
+    $ytDlpDest = Join-Path $toolsDir 'yt-dlp.exe'
+    Copy-Item -LiteralPath $ytDlpSource -Destination $ytDlpDest -Force
+    Assert-BundledBinary -Key 'yt-dlp' -Path $ytDlpDest -MinBytes 1MB
 }
 
 Invoke-Step 'Stage zapret bundle' {
-    if ([string]::IsNullOrWhiteSpace($BundleSource)) {
-        $candidates = @(
-            (Join-Path $env:ProgramData 'YtUnblock\bundle'),
-            (Join-Path ([Environment]::GetFolderPath('UserProfile')) 'Downloads\zapret-discord-youtube-1.10.4\zapret-discord-youtube-1.10.4'),
-            $BundlePayload
-        )
-
-        foreach ($candidate in $candidates) {
-            if (Test-Path (Join-Path $candidate 'bin\winws.exe')) {
-                $BundleSource = $candidate
-                break
-            }
-        }
-    }
-
-    if ([string]::IsNullOrWhiteSpace($BundleSource) -or -not (Test-Path -LiteralPath (Join-Path $BundleSource 'bin\winws.exe'))) {
-        throw 'zapret bundle not found. Pass -BundleSource <folder with bin\winws.exe>.'
-    }
-
-    $bundleSourceFull = [System.IO.Path]::GetFullPath($BundleSource).TrimEnd('\')
     $bundlePayloadFull = [System.IO.Path]::GetFullPath($BundlePayload).TrimEnd('\')
-    Write-Host "Bundle source: $BundleSource"
+    $stagedWinws = Join-Path $BundlePayload 'bin\winws.exe'
 
-    if ($bundleSourceFull -ieq $bundlePayloadFull) {
-        foreach ($sub in @('bin', 'lists')) {
-            if (-not (Test-Path -LiteralPath (Join-Path $BundlePayload $sub))) {
-                throw "The staged bundle is missing '$sub'."
+    if (-not [string]::IsNullOrWhiteSpace($BundleSource)) {
+        $resolvedSource = [System.IO.Path]::GetFullPath($BundleSource).TrimEnd('\')
+        if ($resolvedSource -ieq $bundlePayloadFull) {
+            if (-not $ReuseStagedBundle) {
+                throw 'BundleSource points at installer\payload\bundle. Pass -ReuseStagedBundle explicitly to reuse the staged bundle, or pass the original bundle folder.'
+            }
+            $BundleSource = ''
+        }
+        else {
+            $BundleSource = $resolvedSource
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($BundleSource)) {
+        if (-not $ReuseStagedBundle) {
+            # Only real bundle sources are auto-detected. installer\payload\bundle
+            # is never reused implicitly: it may contain stale or dirty files.
+            $candidates = @(
+                (Join-Path $env:ProgramData 'YtUnblock\bundle'),
+                (Join-Path ([Environment]::GetFolderPath('UserProfile')) 'Downloads\zapret-discord-youtube-1.10.4\zapret-discord-youtube-1.10.4')
+            )
+
+            foreach ($candidate in $candidates) {
+                if (Test-Path -LiteralPath (Join-Path $candidate 'bin\winws.exe')) {
+                    $BundleSource = $candidate
+                    break
+                }
             }
         }
 
-        Write-Host 'Bundle is already staged in payload; keeping it.'
+        if ([string]::IsNullOrWhiteSpace($BundleSource) -and $ReuseStagedBundle) {
+            foreach ($sub in @('bin', 'lists')) {
+                if (-not (Test-Path -LiteralPath (Join-Path $BundlePayload $sub))) {
+                    throw "Cannot reuse staged bundle: installer\payload\bundle\$sub is missing. Pass -BundleSource <folder with bin\winws.exe>."
+                }
+            }
+            if (-not (Test-Path -LiteralPath $stagedWinws -PathType Leaf)) {
+                throw 'Cannot reuse staged bundle: installer\payload\bundle\bin\winws.exe is missing. Pass -BundleSource.'
+            }
+            Write-Host ('Reusing staged bundle in ' + $BundlePayload + ' (-ReuseStagedBundle).')
+        }
+        elseif ([string]::IsNullOrWhiteSpace($BundleSource)) {
+            $existingHint = if (Test-Path -LiteralPath $stagedWinws) {
+                ' A staged bundle exists in installer\payload\bundle; pass -ReuseStagedBundle to reuse it explicitly.'
+            } else { '' }
+            throw ('zapret bundle not found. Pass -BundleSource <folder with bin\winws.exe>.' + $existingHint)
+        }
     }
-    else {
+
+    if (-not [string]::IsNullOrWhiteSpace($BundleSource)) {
+        $bundleSourceFull = [System.IO.Path]::GetFullPath($BundleSource).TrimEnd('\')
+        if (-not (Test-Path -LiteralPath (Join-Path $bundleSourceFull 'bin\winws.exe') -PathType Leaf)) {
+            throw "Bundle source has no bin\winws.exe: $bundleSourceFull"
+        }
+        Write-Host "Bundle source: $bundleSourceFull"
+
         if (Test-Path -LiteralPath $BundlePayload) {
             Remove-Item -LiteralPath $BundlePayload -Recurse -Force
         }
-
         New-Item -ItemType Directory -Force -Path $BundlePayload | Out-Null
+
         foreach ($sub in @('bin', 'lists')) {
-            if (-not (Test-Path -LiteralPath (Join-Path $BundleSource $sub))) {
+            $sourceSub = Join-Path $bundleSourceFull $sub
+            if (-not (Test-Path -LiteralPath $sourceSub -PathType Container)) {
                 throw "The bundle is missing '$sub'."
             }
-
-            Copy-Item -LiteralPath (Join-Path $BundleSource $sub) -Destination $BundlePayload -Recurse -Force
+            $destSub = Join-Path $BundlePayload $sub
+            New-Item -ItemType Directory -Force -Path $destSub | Out-Null
+            foreach ($file in @(Get-ChildItem -LiteralPath $sourceSub -Recurse -Force -File)) {
+                $relative = $file.FullName.Substring($sourceSub.Length).TrimStart('\')
+                if (Test-BundleJunkFile -File $file) {
+                    Write-Host ("  skipped junk from bundle: {0}\\{1}" -f $sub, $relative)
+                    continue
+                }
+                $dest = Join-Path $destSub $relative
+                $destParent = Split-Path -Parent $dest
+                if (-not (Test-Path -LiteralPath $destParent)) {
+                    New-Item -ItemType Directory -Force -Path $destParent | Out-Null
+                }
+                Copy-Item -LiteralPath $file.FullName -Destination $dest -Force
+            }
         }
     }
 
-    if (-not (Test-Path -LiteralPath (Join-Path $BundlePayload 'bin\winws.exe'))) {
-        throw 'Copying the bundle failed: bin\winws.exe is missing in the payload.'
+    if (-not (Test-Path -LiteralPath $stagedWinws -PathType Leaf)) {
+        throw 'The staged bundle is missing bin\winws.exe.'
     }
+    if (-not (Test-Path -LiteralPath (Join-Path $BundlePayload 'lists\list-google.txt') -PathType Leaf)) {
+        throw 'The staged bundle is missing lists\list-google.txt.'
+    }
+
+    $junk = @(Get-ChildItem -LiteralPath $BundlePayload -Recurse -Force -File |
+        Where-Object { Test-BundleJunkFile -File $_ })
+    if ($junk.Count -gt 0) {
+        $names = ($junk | ForEach-Object { $_.FullName.Substring($BundlePayload.Length + 1) }) -join ', '
+        throw ("The staged bundle still contains junk files: {0}. Remove them from the source or rebuild the staged bundle." -f $names)
+    }
+    Write-Host 'Bundle staged without *.bak/*.backup/*-user.txt/empty *.txt files.'
 }
 
 Invoke-Step 'Generate license RTF' {
     $licenseText = @'
-YtUnblock - лицензия и отказ от гарантий
+YtUnblock - лицензия MIT
+
+Copyright (c) 2026 YtUnblock contributors
+
+Программа распространяется по лицензии MIT: разрешено использование,
+копирование, изменение и распространение при сохранении уведомления об
+авторских правах и текста лицензии. Полный текст — в файле licenses\LICENSE
+и в корне репозитория.
 
 YtUnblock - инструмент личного доступа к контенту на своём устройстве.
 Он не является средством обхода блокировок для распространения, не обещает
@@ -327,37 +581,59 @@ YtUnblock - инструмент личного доступа к контент
 ответственности за последствия использования, включая блокировки аккаунтов
 или претензии третьих лиц.
 
-В составе установки используются компоненты третьих лиц:
+В составе установки используются компоненты третьих лиц (подробные
+уведомления и ссылки на исходники — в licenses\THIRD_PARTY_NOTICES.txt):
 - zapret (bol-van) - MIT;
+- Flowseal bundle - MIT; cygwin1.dll - Cygwin (GPLv2+ с исключением);
 - WinDivert - LGPLv3;
-- Flowseal bundle - MIT;
-- yt-dlp - Unlicense;
-- ffmpeg - LGPL/GPL (сборка third-party);
-- Microsoft .NET Runtime - MIT;
-- Microsoft Edge WebView2 Runtime - проприетарный компонент Microsoft.
+- yt-dlp - Unlicense; встроенный Python - PSF-2.0;
+- ffmpeg 9.1-full_build-www.gyan.dev - GPLv3;
+- Microsoft .NET 10 Runtime - MIT;
+- Microsoft Edge WebView2 Runtime / SDK - проприетарный компонент Microsoft.
 Бинарные файлы принадлежат их авторам и распространяются на условиях
 их лицензий.
 '@
     New-Rtf -Text $licenseText -Path (Join-Path $Here 'license.rtf')
 }
 
-Invoke-Step 'Embed close-app script (base64 for -EncodedCommand)' {
-    $scriptPath = Join-Path $Here 'ca\close-app.ps1'
-    $scriptText = Get-Content -LiteralPath $scriptPath -Raw -Encoding UTF8
+function New-Base64Include {
+    param(
+        [string]$SourceScript,
+        [string]$IncludePath,
+        [string]$VariableName,
+        [string]$Comment
+    )
+
+    $scriptText = Get-Content -LiteralPath $SourceScript -Raw -Encoding UTF8
     $base64 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($scriptText))
 
-    $generatedDir = Join-Path $Here 'generated'
-    New-Item -ItemType Directory -Force -Path $generatedDir | Out-Null
-    $wxiPath = Join-Path $generatedDir 'close-app.wxi'
+    $generatedDir = Split-Path -Parent $IncludePath
+    if (-not (Test-Path -LiteralPath $generatedDir)) {
+        New-Item -ItemType Directory -Force -Path $generatedDir | Out-Null
+    }
 
     $content = '<?xml version="1.0" encoding="utf-8"?>' + "`r`n" +
         '<Include>' + "`r`n" +
-        '  <!-- Generated by build.ps1 from ca\close-app.ps1. Do not edit. -->' + "`r`n" +
-        '  <?define CloseAppBase64 = "' + $base64 + '" ?>' + "`r`n" +
+        ('  <!-- ' + $Comment + ' -->') + "`r`n" +
+        ('  <?define ' + $VariableName + ' = "' + $base64 + '" ?>') + "`r`n" +
         '</Include>' + "`r`n"
 
-    Set-Content -LiteralPath $wxiPath -Value $content -Encoding UTF8
-    Write-Host ("close-app.ps1 embedded: {0:N0} chars, base64 {1:N0} chars" -f $scriptText.Length, $base64.Length)
+    Set-Content -LiteralPath $IncludePath -Value $content -Encoding UTF8
+    Write-Host ("{0} embedded: {1:N0} chars, base64 {2:N0} chars" -f (Split-Path -Leaf $SourceScript), $scriptText.Length, $base64.Length)
+}
+
+Invoke-Step 'Embed close-app script (base64 for -EncodedCommand)' {
+    New-Base64Include -SourceScript (Join-Path $Here 'ca\close-app.ps1') `
+        -IncludePath (Join-Path $Here 'generated\close-app.wxi') `
+        -VariableName 'CloseAppBase64' `
+        -Comment 'Generated by build.ps1 from ca\close-app.ps1. Do not edit.'
+}
+
+Invoke-Step 'Embed ProgramData prepare script (base64 for -EncodedCommand)' {
+    New-Base64Include -SourceScript (Join-Path $Here 'ca\prepare-programdata.ps1') `
+        -IncludePath (Join-Path $Here 'generated\prepare-programdata.wxi') `
+        -VariableName 'PrepareProgramDataBase64' `
+        -Comment 'Generated by build.ps1 from ca\prepare-programdata.ps1. Do not edit.'
 }
 
 Invoke-Step 'Compile MSI (WiX v5)' {
@@ -373,17 +649,19 @@ Invoke-Step 'Compile MSI (WiX v5)' {
         '-ext', 'WixToolset.UI.wixext',
         '-ext', 'WixToolset.Util.wixext',
         '-d', "Version=$Version",
+        '-d', "ProductCode=$ProductCode",
         '-d', "LicenseRtf=$licensePath",
         '-d', "AppExe=$appExe",
         '-o', $MsiPath
     )
 
-    & wix @wixArgs
+    & $WixExe @wixArgs
     if ($LASTEXITCODE -ne 0) { throw 'wix build failed.' }
+    Write-Host ("Version {0}, deterministic ProductCode {{{1}}}" -f $Version, $ProductCode)
 }
 
-Invoke-Step 'Validate MSI (ICE; ICE43/ICE57 are per-machine shortcut false positives)' {
-    & wix msi validate -sice ICE43 -sice ICE57 $MsiPath
+Invoke-Step 'Validate MSI (ICE; ICE43/ICE57 are per-machine shortcut false positives, ICE63 is expected because WixCloseApplications runs before RemoveExistingProducts)' {
+    & $WixExe msi validate -sice ICE43 -sice ICE57 -sice ICE63 $MsiPath
     if ($LASTEXITCODE -ne 0) { throw 'wix msi validate failed.' }
 }
 
@@ -474,6 +752,30 @@ Invoke-Step 'Check custom action command lines' {
         throw 'WixCloseApplications is missing: the user gets no close prompt.'
     }
 
+    foreach ($requiredCheckAction in @('PrepareProgramData', 'EnsureWebView2', 'ConfigureService', 'CleanupUninstall')) {
+        if (-not $actions.ContainsKey($requiredCheckAction)) {
+            throw ("The {0} custom action is missing." -f $requiredCheckAction)
+        }
+        $t = [int]$actionTypes[$requiredCheckAction]
+        if (($t -band 0x400) -eq 0 -or ($t -band 0x800) -eq 0 -or ($t -band 0x40) -ne 0) {
+            throw ("{0} must be deferred, elevated and Return=check (type {1})." -f $requiredCheckAction, $t)
+        }
+    }
+
+    if (-not $actions.ContainsKey('SetPrepareProgramData')) {
+        throw 'SetPrepareProgramData command line (CustomActionData) is missing.'
+    }
+    $prepareCommand = $actions['SetPrepareProgramData']
+    if ($prepareCommand.Length -lt 4000 -or $prepareCommand -notmatch '-EncodedCommand\s+[A-Za-z0-9+/=]{100,}$') {
+        throw ("The embedded PrepareProgramData command looks truncated ({0} chars)." -f $(if ($prepareCommand) { $prepareCommand.Length } else { 0 }))
+    }
+    $prepareBase64 = [regex]::Match($prepareCommand, '-EncodedCommand\s+([A-Za-z0-9+/=]+)$').Groups[1].Value
+    $prepareDecoded = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($prepareBase64))
+    $prepareSource = Get-Content -LiteralPath (Join-Path $Here 'ca\prepare-programdata.ps1') -Raw -Encoding UTF8
+    if ($prepareDecoded.Trim() -ne $prepareSource.Trim()) {
+        throw 'Embedded PrepareProgramData script does not match ca\prepare-programdata.ps1.'
+    }
+
     $caPath = Join-Path $Here 'ca\service-ca.ps1'
     $caText = Get-Content -LiteralPath $caPath -Raw
     if ($caText -match '(?i)sc\.exe\s+config') {
@@ -484,13 +786,16 @@ Invoke-Step 'Check custom action command lines' {
     # run outside InstallInitialize..InstallFinalize. Scheduling it in the UI
     # sequence fails the live install with error 2762 and then 1603.
     $sequence = @{}
-    $view = $db.OpenView('SELECT Action,Sequence FROM InstallExecuteSequence')
+    $sequenceConditions = @{}
+    $view = $db.OpenView('SELECT Action,Sequence,Condition FROM InstallExecuteSequence')
     $null = $view.Execute()
     while ($record = $view.Fetch()) {
-        $sequence[$record.StringData(1)] = $record.IntegerData(2)
+        $name = $record.StringData(1)
+        $sequence[$name] = $record.IntegerData(2)
+        $sequenceConditions[$name] = $record.StringData(3)
     }
 
-    $view = $db.OpenView('SELECT Action,Sequence FROM InstallUISequence')
+    $view = $db.OpenView('SELECT Action FROM InstallUISequence')
     $null = $view.Execute()
     while ($record = $view.Fetch()) {
         $action = $record.StringData(1)
@@ -498,7 +803,7 @@ Invoke-Step 'Check custom action command lines' {
             throw ("'{0}' is scheduled in InstallUISequence; Windows Installer rejects it with error 2762." -f $action)
         }
 
-        if ($action -eq 'CloseAppBeforeUpgrade' -or $action -eq 'CloseAppBeforeInstall' -or $action -eq 'CloseAppBeforeRemove' -or $action -eq 'EnsureWebView2') {
+        if ($action -eq 'CloseAppBeforeUpgrade' -or $action -eq 'CloseAppBeforeInstall' -or $action -eq 'CloseAppBeforeRemove' -or $action -eq 'EnsureWebView2' -or $action -eq 'PrepareProgramData') {
             throw ("'{0}' must run from InstallExecuteSequence, not InstallUISequence." -f $action)
         }
     }
@@ -519,9 +824,9 @@ Invoke-Step 'Check custom action command lines' {
         throw ("EnsureWebView2 ({0}) is outside InstallInitialize..InstallFinalize." -f $sequence['EnsureWebView2'])
     }
 
-    foreach ($action in @('Wix4CloseApplications_X64', 'CloseAppBeforeInstall', 'CloseAppBeforeRemove')) {
+    foreach ($action in @('Wix4CloseApplications_X64', 'CloseAppBeforeInstall', 'CloseAppBeforeRemove', 'PrepareProgramData', 'ConfigureService', 'StopServiceBeforeInstall', 'StopServiceBeforeRemove', 'CleanupUninstall')) {
         if (-not $sequence.ContainsKey($action)) {
-            continue
+            throw ("'{0}' is missing from InstallExecuteSequence." -f $action)
         }
 
         if ($sequence[$action] -le $sequence['InstallInitialize'] -or $sequence[$action] -ge $sequence['InstallFinalize']) {
@@ -529,26 +834,76 @@ Invoke-Step 'Check custom action command lines' {
         }
     }
 
-    if ($sequence['Wix4CloseApplications_X64'] -and -not $sequence['InstallInitialize']) {
-        throw 'InstallInitialize is missing from the execute sequence.'
+    if (-not $sequence.ContainsKey('RollbackService')) {
+        throw 'RollbackService is missing from InstallExecuteSequence.'
+    }
+
+    if ($sequence['RemoveExistingProducts'] -le $sequence['InstallInitialize']) {
+        throw ("RemoveExistingProducts ({0}) must be scheduled after InstallInitialize (MajorUpgrade Schedule=afterInstallInitialize)." -f $sequence['RemoveExistingProducts'])
+    }
+
+    # Interactive prompt/close MUST run after InstallInitialize and before the
+    # old product is removed, so the user is prompted before the old package's
+    # silent close-app actions can run.
+    if ($sequence['Wix4CloseApplications_X64'] -le $sequence['InstallInitialize']) {
+        throw ("Wix4CloseApplications_X64 ({0}) must run after InstallInitialize." -f $sequence['Wix4CloseApplications_X64'])
+    }
+    if ($sequence['Wix4CloseApplications_X64'] -ge $sequence['RemoveExistingProducts']) {
+        throw ("Wix4CloseApplications_X64 ({0}) must run before RemoveExistingProducts ({1})." -f $sequence['Wix4CloseApplications_X64'], $sequence['RemoveExistingProducts'])
+    }
+    if ($sequence['Wix4CloseApplications_X64'] -ge $sequence['InstallFiles'] -or $sequence['Wix4CloseApplications_X64'] -ge $sequence['RemoveFiles']) {
+        throw 'Wix4CloseApplications_X64 must run before InstallFiles and RemoveFiles.'
+    }
+
+    if ($sequence['PrepareProgramData'] -le $sequence['RemoveExistingProducts']) {
+        throw ("PrepareProgramData ({0}) must run after RemoveExistingProducts ({1})." -f $sequence['PrepareProgramData'], $sequence['RemoveExistingProducts'])
+    }
+    if ($sequence['PrepareProgramData'] -ge $sequence['InstallFiles']) {
+        throw ("PrepareProgramData ({0}) must run before InstallFiles ({1})." -f $sequence['PrepareProgramData'], $sequence['InstallFiles'])
+    }
+    if ($sequenceConditions['PrepareProgramData'] -notmatch 'NOT REMOVE~\s*=\s*"ALL"') {
+        throw ("PrepareProgramData condition looks wrong: {0}" -f $sequenceConditions['PrepareProgramData'])
     }
 
     if (-not $sequence.ContainsKey('CloseAppBeforeUpgrade')) {
-        throw 'CloseAppBeforeUpgrade is missing: the 1.1.1 taskkill would run before the app closes.'
+        throw 'CloseAppBeforeUpgrade is missing.'
+    }
+    if ($sequenceConditions['CloseAppBeforeUpgrade'] -notmatch 'UILevel\s*<\s*3') {
+        throw ("CloseAppBeforeUpgrade must only run in silent mode (UILevel < 3): {0}" -f $sequenceConditions['CloseAppBeforeUpgrade'])
+    }
+    if ($sequence['CloseAppBeforeUpgrade'] -ge $sequence['InstallValidate']) {
+        throw ("CloseAppBeforeUpgrade ({0}) must run before InstallValidate ({1})." -f $sequence['CloseAppBeforeUpgrade'], $sequence['InstallValidate'])
     }
 
-    if ($sequence['CloseAppBeforeUpgrade'] -ge $sequence['RemoveExistingProducts']) {
-        throw ("CloseAppBeforeUpgrade ({0}) must run before RemoveExistingProducts ({1})." -f $sequence['CloseAppBeforeUpgrade'], $sequence['RemoveExistingProducts'])
+    if ($sequenceConditions['CloseAppBeforeInstall'] -notmatch 'UILevel\s*<\s*3') {
+        throw ("CloseAppBeforeInstall must only run in silent mode (UILevel < 3): {0}" -f $sequenceConditions['CloseAppBeforeInstall'])
+    }
+    if ($sequence['CloseAppBeforeInstall'] -ge $sequence['InstallFiles']) {
+        throw ("CloseAppBeforeInstall ({0}) must run before InstallFiles ({1})." -f $sequence['CloseAppBeforeInstall'], $sequence['InstallFiles'])
+    }
+    if ($sequence['StopServiceBeforeInstall'] -ge $sequence['InstallFiles']) {
+        throw 'StopServiceBeforeInstall must run before InstallFiles.'
+    }
+    if ($sequence['CloseAppBeforeRemove'] -ge $sequence['RemoveFiles']) {
+        throw ("CloseAppBeforeRemove ({0}) must run before RemoveFiles ({1})." -f $sequence['CloseAppBeforeRemove'], $sequence['RemoveFiles'])
+    }
+    if ($sequenceConditions['CloseAppBeforeRemove'] -notmatch 'UILevel\s*<\s*3') {
+        throw ("CloseAppBeforeRemove must only run in silent mode (UILevel < 3): {0}" -f $sequenceConditions['CloseAppBeforeRemove'])
+    }
+    if ($sequence['StopServiceBeforeRemove'] -ge $sequence['RemoveFiles']) {
+        throw 'StopServiceBeforeRemove must run before RemoveFiles.'
+    }
+    if ($sequence['CleanupUninstall'] -le $sequence['RemoveFiles']) {
+        throw 'CleanupUninstall must run after RemoveFiles.'
+    }
+    if ($sequenceConditions['CleanupUninstall'] -notmatch 'NOT UPGRADINGPRODUCTCODE') {
+        throw ("CleanupUninstall must be skipped during upgrades: {0}" -f $sequenceConditions['CleanupUninstall'])
     }
 
-    if ($sequence['CloseAppBeforeUpgrade'] -ge $sequence['InstallFiles']) {
-        throw 'CloseAppBeforeUpgrade must run before InstallFiles.'
-    }
-
-    Write-Host ("Sequence: upgrade-close={0}, close-before-install={1}, close-apps={2}, install-files={3}, ensure-webview2={4}, configure-service={5}, close-before-remove={6}, remove-files={7}, install-init={8}, install-final={9}" -f `
-            $sequence['CloseAppBeforeUpgrade'], $sequence['CloseAppBeforeInstall'], $sequence['Wix4CloseApplications_X64'], $sequence['InstallFiles'], `
-            $sequence['EnsureWebView2'], $sequence['ConfigureService'], `
-            $sequence['CloseAppBeforeRemove'], $sequence['RemoveFiles'], $sequence['InstallInitialize'], $sequence['InstallFinalize'])
+    Write-Host ("Sequence: upgrade-close={0}, close-apps={1}, remove-old={2}, prepare={3}, close-before-install={4}, install-files={5}, ensure-webview2={6}, configure-service={7}, close-before-remove={8}, remove-files={9}, cleanup={10}, install-init={11}, install-final={12}" -f `
+            $sequence['CloseAppBeforeUpgrade'], $sequence['Wix4CloseApplications_X64'], $sequence['RemoveExistingProducts'], $sequence['PrepareProgramData'], `
+            $sequence['CloseAppBeforeInstall'], $sequence['InstallFiles'], $sequence['EnsureWebView2'], $sequence['ConfigureService'], `
+            $sequence['CloseAppBeforeRemove'], $sequence['RemoveFiles'], $sequence['CleanupUninstall'], $sequence['InstallInitialize'], $sequence['InstallFinalize'])
 
     Write-Host 'No backslash-before-quote sequences, sc.exe config, --sid, or direct taskkill in custom actions.'
 }
@@ -572,16 +927,15 @@ Invoke-Step 'Check package identity and upgrade table' {
         throw ("UpgradeCode changed: {0}" -f $props['UpgradeCode'])
     }
 
-    if ($Version -eq '1.2.1' -and $props['ProductCode'] -eq '{30840201-2F40-4D70-AA92-F38C48E9CC5D}') {
-        throw 'ProductCode was not regenerated: it still matches the 1.2.0 package.'
+    $expectedProductCode = '{' + $ProductCode + '}'
+    if ($props['ProductCode'] -ne $expectedProductCode) {
+        throw ("ProductCode is '{0}', expected '{1}' for version {2}." -f $props['ProductCode'], $expectedProductCode, $Version)
     }
 
-    if ($Version -eq '1.2.1' -and $props['ProductCode'] -eq '{CE104D94-3A62-4982-87F5-8ECF9E2ECA9C}') {
-        throw 'ProductCode was not regenerated: it still matches the 1.1.2 package.'
-    }
-
-    if ($Version -eq '1.2.1' -and $props['ProductCode'] -eq '{031A9E52-EACB-4FF1-AF49-305CB5A1CCDD}') {
-        throw 'ProductCode was not regenerated: it still matches the 1.1.1 package.'
+    foreach ($historical in $HistoricalProductCodes.GetEnumerator()) {
+        if ($historical.Key -ne $Version -and $props['ProductCode'] -eq ('{' + $historical.Value + '}')) {
+            throw ("ProductCode was not regenerated: it still matches the {0} package." -f $historical.Key)
+        }
     }
 
     $view = $db.OpenView('SELECT VersionMin,VersionMax,Language,Attributes,UpgradeCode FROM Upgrade')
@@ -605,6 +959,8 @@ Invoke-Step 'Check payload contents' {
         @{ Path = 'app\prereq\MicrosoftEdgeWebView2RuntimeInstallerX64.exe'; MinSize = 100MB },
         @{ Path = 'app\setup\service-ca.ps1'; MinSize = 1KB },
         @{ Path = 'app\setup\webview2-prereq.ps1'; MinSize = 1KB },
+        @{ Path = 'app\licenses\LICENSE'; MinSize = 100 },
+        @{ Path = 'app\licenses\THIRD_PARTY_NOTICES.txt'; MinSize = 500 },
         @{ Path = 'app\service\YtUnblock.Service.exe'; MinSize = 1KB },
         @{ Path = 'app\service\coreclr.dll'; MinSize = 1MB },
         @{ Path = 'app\coreclr.dll'; MinSize = 1MB },
@@ -627,18 +983,34 @@ Invoke-Step 'Check payload contents' {
     }
 
     $serviceExe = Join-Path $Payload 'app\service\YtUnblock.Service.exe'
-    $serviceVersion = (Get-Item -LiteralPath $serviceExe).VersionInfo.ProductVersion
+    $serviceVersion = [string](Get-Item -LiteralPath $serviceExe).VersionInfo.ProductVersion
+    $serviceVersion = ($serviceVersion -split '\+', 2)[0].Trim()
     if ($serviceVersion -ne $Version) {
         throw ("Service version is '{0}', expected '{1}'." -f $serviceVersion, $Version)
     }
 
     $appExe = Join-Path $Payload 'app\YtUnblock.exe'
-    $appVersion = (Get-Item -LiteralPath $appExe).VersionInfo.ProductVersion
+    $appVersion = [string](Get-Item -LiteralPath $appExe).VersionInfo.ProductVersion
+    $appVersion = ($appVersion -split '\+', 2)[0].Trim()
     if ($appVersion -ne $Version) {
         throw ("Application version is '{0}', expected '{1}'." -f $appVersion, $Version)
     }
 
-    Write-Host 'yt-dlp, ffmpeg, WebView2 installer, bundle, self-contained app/service, runtimes and setup helpers are staged.'
+    $bundleJunk = @(Get-ChildItem -LiteralPath $BundlePayload -Recurse -Force -File -ErrorAction SilentlyContinue |
+        Where-Object { Test-BundleJunkFile -File $_ })
+    if ($bundleJunk.Count -gt 0) {
+        throw ('Bundle payload contains junk files: ' + (($bundleJunk | ForEach-Object { $_.FullName }) -join ', '))
+    }
+
+    foreach ($licenseName in @('LICENSE', 'THIRD_PARTY_NOTICES.txt')) {
+        $stagedHash = (Get-FileHash -LiteralPath (Join-Path $AppPayload "licenses\$licenseName") -Algorithm SHA256).Hash
+        $sourceHash = (Get-FileHash -LiteralPath (Join-Path $Repo $licenseName) -Algorithm SHA256).Hash
+        if ($stagedHash -ne $sourceHash) {
+            throw ("Staged license file does not match the repository copy: {0}" -f $licenseName)
+        }
+    }
+
+    Write-Host 'yt-dlp, ffmpeg, WebView2 installer, bundle, self-contained app/service, runtimes, license files and setup helpers are staged.'
 }
 
 if (-not (Test-Path -LiteralPath $MsiPath)) {

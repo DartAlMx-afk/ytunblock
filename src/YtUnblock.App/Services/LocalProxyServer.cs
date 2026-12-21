@@ -36,6 +36,8 @@ public sealed class LocalProxyServer : IDisposable
     private const int DnsCacheSeconds = 60;
     private const int DnsCacheEntries = 256;
     private const int UnverifiedWarnIntervalMs = 60 * 1000;
+    private const int IdleTimeoutMs = 30 * 60 * 1000;
+    private const int IdleSweepMs = 30 * 1000;
 
     private readonly AppLogger _log;
     private readonly IpPinService _resolver;
@@ -58,6 +60,7 @@ public sealed class LocalProxyServer : IDisposable
     private int _activeConnections;
     private int _totalConnections;
     private int _portExhaustedLogged;
+    private bool _dohCacheState;
     private bool _disposed;
 
     public LocalProxyServer(
@@ -70,6 +73,7 @@ public sealed class LocalProxyServer : IDisposable
         _resolver = resolver;
         _settings = settings;
         _blockedIps = new HashSet<string>(blockedIps ?? [], StringComparer.OrdinalIgnoreCase);
+        _dohCacheState = settings?.DohEnabled ?? true;
     }
 
     /// <summary>Loopback port the browser must use. Valid once <see cref="Start"/> has returned.</summary>
@@ -327,13 +331,12 @@ public sealed class LocalProxyServer : IDisposable
             }
 
             var counters = new TunnelCounters();
-            var up = PumpAsync(tunnel.Client, outbound.Socket, counters, toUpstream: true, ct);
-            var down = PumpAsync(outbound.Socket, tunnel.Client, counters, toUpstream: false, ct);
+            using var tunnelCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var up = PumpAsync(tunnel.Client, outbound.Socket, counters, toUpstream: true, tunnelCts);
+            var down = PumpAsync(outbound.Socket, tunnel.Client, counters, toUpstream: false, tunnelCts);
 
-            await Task.WhenAny(up, down).ConfigureAwait(false);
-            tunnel.Close();
-            await SwallowAsync(up).ConfigureAwait(false);
-            await SwallowAsync(down).ConfigureAwait(false);
+            await RelayUntilDoneAsync(id, host, port, counters, up, down, tunnel, tunnelCts, ct)
+                .ConfigureAwait(false);
 
             sw.Stop();
             _log.Info(
@@ -406,13 +409,12 @@ public sealed class LocalProxyServer : IDisposable
             await SendAllAsync(outbound.Socket, requestBytes, ct).ConfigureAwait(false);
 
             var counters = new TunnelCounters();
-            var up = PumpAsync(tunnel.Client, outbound.Socket, counters, toUpstream: true, ct);
-            var down = PumpAsync(outbound.Socket, tunnel.Client, counters, toUpstream: false, ct);
+            using var tunnelCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var up = PumpAsync(tunnel.Client, outbound.Socket, counters, toUpstream: true, tunnelCts);
+            var down = PumpAsync(outbound.Socket, tunnel.Client, counters, toUpstream: false, tunnelCts);
 
-            await Task.WhenAny(up, down).ConfigureAwait(false);
-            tunnel.Close();
-            await SwallowAsync(up).ConfigureAwait(false);
-            await SwallowAsync(down).ConfigureAwait(false);
+            await RelayUntilDoneAsync(id, host, port, counters, up, down, tunnel, tunnelCts, ct)
+                .ConfigureAwait(false);
 
             sw.Stop();
             _log.Info(
@@ -594,8 +596,39 @@ public sealed class LocalProxyServer : IDisposable
             // The connected socket is handed over only if the probe confirmed the node.
             var probeTask = ProbeEndpointAsync(host, ip, port, ConnectTimeoutMs, FirstByteTimeoutMs, ct);
             var connectTask = ConnectOnceAsync(ip, port, ct);
-            var probe = await probeTask.ConfigureAwait(false);
-            var (outbound, failure, detail) = await connectTask.ConfigureAwait(false);
+            ProbeResult probe;
+            (Outbound? Outbound, ConnectFailure Failure, string Detail) connected;
+            try
+            {
+                probe = await probeTask.ConfigureAwait(false);
+                connected = await connectTask.ConfigureAwait(false);
+            }
+            catch
+            {
+                // A failed/cancelled probe must not leak the parallel connect's
+                // socket and local port: observe both tasks and release any
+                // outbound socket that completes after this point.
+                _ = probeTask.ContinueWith(
+                    static t => _ = t.Exception,
+                    CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+                _ = connectTask.ContinueWith(
+                    t =>
+                    {
+                        _ = t.Exception;
+                        if (t.IsCompletedSuccessfully)
+                        {
+                            DiscardOutbound(t.Result.Outbound);
+                        }
+                    },
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+                throw;
+            }
+
+            var (outbound, failure, detail) = connected;
 
             if (probe.Status == EndpointProbeStatus.Unavailable)
             {
@@ -884,7 +917,7 @@ public sealed class LocalProxyServer : IDisposable
         return good > 0 && Environment.TickCount64 - good <= FreshEndpointMs;
     }
 
-    private static void DiscardOutbound(Outbound? outbound)
+    private void DiscardOutbound(Outbound? outbound)
     {
         if (outbound is null)
         {
@@ -898,6 +931,10 @@ public sealed class LocalProxyServer : IDisposable
         catch
         {
             // ignored
+        }
+        finally
+        {
+            _ports.Release(outbound.LocalPort);
         }
     }
 
@@ -1035,12 +1072,19 @@ public sealed class LocalProxyServer : IDisposable
 
     private async Task<IReadOnlyList<string>> ResolveCachedAsync(string host, CancellationToken ct)
     {
+        var preferDoh = _settings?.DohEnabled ?? true;
+        if (preferDoh != _dohCacheState)
+        {
+            _dohCacheState = preferDoh;
+            _dns.Clear();
+        }
+
         if (_dns.TryGetValue(host, out var cached) && cached.ExpiresAt > DateTime.UtcNow)
         {
             return cached.Addresses;
         }
 
-        var addresses = await _resolver.ResolveProxyCandidatesAsync(host, ct).ConfigureAwait(false);
+        var addresses = await _resolver.ResolveProxyCandidatesAsync(host, preferDoh, ct).ConfigureAwait(false);
         if (addresses.Count > 0)
         {
             if (_dns.Count >= DnsCacheEntries)
@@ -1054,22 +1098,95 @@ public sealed class LocalProxyServer : IDisposable
         return addresses;
     }
 
-    private static async Task<long> PumpAsync(
+    private async Task RelayUntilDoneAsync(
+        long id,
+        string host,
+        int port,
+        TunnelCounters counters,
+        Task up,
+        Task down,
+        LiveTunnel tunnel,
+        CancellationTokenSource tunnelCts,
+        CancellationToken ct)
+    {
+        var all = Task.WhenAll(up, down);
+        try
+        {
+            while (!all.IsCompleted)
+            {
+                var delay = Task.Delay(IdleSweepMs, ct);
+                var finished = await Task.WhenAny(all, delay).ConfigureAwait(false);
+                if (finished == all)
+                {
+                    break;
+                }
+
+                ct.ThrowIfCancellationRequested();
+                var idle = Environment.TickCount64 - Interlocked.Read(ref counters.LastActivityTicks);
+                if (idle >= IdleTimeoutMs)
+                {
+                    _log.Info($"Proxy #{id} tunnel {host}:{port} idle for {idle / 1000} s, closing");
+                    break;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Proxy shutdown: the tunnels are closed below.
+        }
+        finally
+        {
+            Abort(tunnelCts);
+            tunnel.Close();
+            await SwallowAsync(all).ConfigureAwait(false);
+        }
+    }
+
+    private static void Abort(CancellationTokenSource cts)
+    {
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // ignored
+        }
+    }
+
+    private static void TryShutdownSend(Socket socket)
+    {
+        try
+        {
+            socket.Shutdown(SocketShutdown.Send);
+        }
+        catch (SocketException)
+        {
+            // The peer is already gone.
+        }
+        catch (ObjectDisposedException)
+        {
+            // ignored
+        }
+    }
+
+    private static async Task PumpAsync(
         Socket from,
         Socket to,
         TunnelCounters counters,
         bool toUpstream,
-        CancellationToken ct)
+        CancellationTokenSource tunnelCts)
     {
+        var token = tunnelCts.Token;
         var buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
         try
         {
-            while (true)
+            while (!token.IsCancellationRequested)
             {
                 int read;
                 try
                 {
-                    read = await from.ReceiveAsync(buffer.AsMemory(0, BufferSize), SocketFlags.None, ct)
+                    read = await from.ReceiveAsync(buffer.AsMemory(0, BufferSize), SocketFlags.None, token)
                         .ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
@@ -1078,6 +1195,7 @@ public sealed class LocalProxyServer : IDisposable
                 }
                 catch (SocketException)
                 {
+                    Abort(tunnelCts);
                     break;
                 }
                 catch (ObjectDisposedException)
@@ -1087,9 +1205,13 @@ public sealed class LocalProxyServer : IDisposable
 
                 if (read <= 0)
                 {
+                    // Graceful EOF: pass the FIN on to the peer only. The opposite
+                    // direction stays open until it finishes on its own or goes idle.
+                    TryShutdownSend(to);
                     break;
                 }
 
+                Interlocked.Exchange(ref counters.LastActivityTicks, Environment.TickCount64);
                 if (toUpstream)
                 {
                     Interlocked.Add(ref counters.UpstreamBytes, read);
@@ -1101,28 +1223,25 @@ public sealed class LocalProxyServer : IDisposable
 
                 try
                 {
-                    await SendAllAsync(to, buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                    await SendAllAsync(to, buffer.AsMemory(0, read), token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
                     break;
                 }
-                catch (SocketException)
+                catch (Exception ex) when (ex is SocketException or ObjectDisposedException or IOException)
                 {
+                    Abort(tunnelCts);
                     break;
                 }
-                catch (ObjectDisposedException)
-                {
-                    break;
-                }
+
+                Interlocked.Exchange(ref counters.LastActivityTicks, Environment.TickCount64);
             }
         }
         finally
         {
             ArrayPool<byte>.Shared.Return(buffer);
         }
-
-        return toUpstream ? Interlocked.Read(ref counters.UpstreamBytes) : Interlocked.Read(ref counters.DownstreamBytes);
     }
 
     private static async Task SendAllAsync(Socket socket, ReadOnlyMemory<byte> data, CancellationToken ct)
@@ -1352,6 +1471,7 @@ public sealed class LocalProxyServer : IDisposable
     {
         public long UpstreamBytes;
         public long DownstreamBytes;
+        public long LastActivityTicks = Environment.TickCount64;
     }
 
     private sealed class LiveTunnel(Socket client)

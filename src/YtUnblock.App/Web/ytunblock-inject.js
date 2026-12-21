@@ -84,6 +84,11 @@
     progressVideoId: '',
     progressHandler: null,
     progressEndedHandler: null,
+    progressSeekingHandler: null,
+    progressSeekedHandler: null,
+    progressRateHandler: null,
+    progressLastTime: NaN,
+    progressWatched: 0,
     lastProgressAt: 0,
     sentFinishFor: '',
     emptyPreview: false,
@@ -482,7 +487,7 @@
       settingsRow(
         'Удалять просмотренные видео',
         'После просмотра файлы удаляются с компьютера',
-        switchButton('ytub-delete-watched', 'Удалять просмотренные видео', true)
+        switchButton('ytub-delete-watched', 'Удалять просмотренные видео', false)
       ),
       settingsRow(
         'На компьютере',
@@ -1652,7 +1657,9 @@
       thumbnailUrl: `https://i.ytimg.com/vi/${videoId}/mqdefault.jpg`,
       durationSec: duration,
       lastPositionSec: position,
-      watchedSec: position
+      // Adding a video that happens to be open at 60% is not "watched": only
+      // real playback time accumulated by the progress tracker counts.
+      watchedSec: 0
     };
   }
 
@@ -2147,7 +2154,7 @@
     }
   }
 
-  function showDeferredToast(video, filesDeleted) {
+  function showDeferredToast(video, filesDeleted, filesKept) {
     if (!deferredToast) {
       return;
     }
@@ -2155,7 +2162,9 @@
     if (deferredToastText) {
       deferredToastText.textContent = filesDeleted
         ? 'Просмотрено — файл удалён'
-        : 'Убрано из отложенных';
+        : filesKept
+          ? 'Просмотрено — скачанные файлы сохранены'
+          : 'Просмотрено — убрано из отложенных';
     }
     deferredToast.classList.add('ytub-show');
     if (deferredToastTimer) {
@@ -2187,7 +2196,7 @@
     }
     state.lastDeferredEventAt = event.at;
     if (event.kind === 'watched' && event.video) {
-      showDeferredToast(event.video, !!event.filesDeleted);
+      showDeferredToast(event.video, !!event.filesDeleted, !!event.filesKept);
     }
   }
 
@@ -3891,26 +3900,72 @@
   }
 
   function unbindProgress() {
-    if (state.progressVideo && state.progressHandler) {
-      state.progressVideo.removeEventListener('timeupdate', state.progressHandler);
-    }
-    if (state.progressVideo && state.progressEndedHandler) {
-      state.progressVideo.removeEventListener('ended', state.progressEndedHandler);
+    const video = state.progressVideo;
+    if (video) {
+      if (state.progressHandler) {
+        video.removeEventListener('timeupdate', state.progressHandler);
+      }
+      if (state.progressEndedHandler) {
+        video.removeEventListener('ended', state.progressEndedHandler);
+      }
+      if (state.progressSeekingHandler) {
+        video.removeEventListener('seeking', state.progressSeekingHandler);
+      }
+      if (state.progressSeekedHandler) {
+        video.removeEventListener('seeked', state.progressSeekedHandler);
+      }
+      if (state.progressRateHandler) {
+        video.removeEventListener('ratechange', state.progressRateHandler);
+      }
     }
     state.progressVideo = null;
     state.progressHandler = null;
     state.progressEndedHandler = null;
+    state.progressSeekingHandler = null;
+    state.progressSeekedHandler = null;
+    state.progressRateHandler = null;
+    state.progressLastTime = NaN;
+    state.progressWatched = 0;
     state.progressVideoId = '';
   }
 
-  function sendProgress(video, videoId, force) {
+  // Called on every media timeupdate. Only normal forward playback delta counts
+  // as watched time; seeks and jumps reset the reference point and add nothing.
+  function trackProgressTick(video, videoId) {
+    const nowTime = Math.max(0, Number(video.currentTime) || 0);
+    const item = findDeferredItem(videoId);
+    if (!item) {
+      state.progressLastTime = video.seeking ? NaN : nowTime;
+      return;
+    }
+
+    const stored = Math.max(0, Number(item.watchedSec) || 0);
+    if (stored > state.progressWatched) {
+      state.progressWatched = stored;
+    }
+
+    const last = state.progressLastTime;
+    if (Number.isFinite(last)) {
+      const delta = nowTime - last;
+      const rate = Math.max(1, Number(video.playbackRate) || 1);
+      const maxStep = Math.max(1.5, rate * 1.5);
+      if (!video.seeking && !video.paused && delta > 0 && delta <= maxStep) {
+        state.progressWatched += delta;
+      }
+    }
+
+    state.progressLastTime = video.seeking ? NaN : nowTime;
+  }
+
+  function sendProgress(video, videoId, force, ended) {
     if (!videoId || videoId !== currentVideoId()) {
       return;
     }
     if (state.undoVideoId && state.undoVideoId === videoId) {
       return;
     }
-    if (!findDeferredItem(videoId)) {
+    const item = findDeferredItem(videoId);
+    if (!item) {
       return;
     }
 
@@ -3920,9 +3975,12 @@
     }
 
     const position = Math.max(0, Number(video.currentTime) || 0);
-    const item = findDeferredItem(videoId);
-    const watched = Math.max(position, Number(item && item.watchedSec) || 0);
-    const finished = watched >= duration * 0.9;
+    const stored = Math.max(0, Number(item.watchedSec) || 0);
+    // "ended" is the media element finishing naturally; only then is the whole
+    // duration counted. Otherwise use accumulated real playback time, never
+    // the seek position.
+    const watched = Math.min(duration, ended ? duration : Math.max(stored, state.progressWatched));
+    const finished = !!ended || watched >= duration * 0.9;
     const now = Date.now();
 
     if (finished) {
@@ -3941,7 +3999,8 @@
       videoId,
       positionSec: position,
       watchedSec: watched,
-      durationSec: duration
+      durationSec: duration,
+      ended: !!ended
     });
   }
 
@@ -3969,10 +4028,33 @@
     state.progressVideoId = videoId;
     state.lastProgressAt = 0;
     state.sentFinishFor = '';
-    state.progressHandler = () => sendProgress(video, videoId, false);
+    state.progressWatched = Math.max(0, Number(findDeferredItem(videoId)?.watchedSec) || 0);
+    state.progressLastTime = Number.isFinite(Number(video.currentTime)) ? Number(video.currentTime) : NaN;
+
+    state.progressHandler = () => {
+      trackProgressTick(video, videoId);
+      sendProgress(video, videoId, false, false);
+    };
+    state.progressEndedHandler = () => {
+      state.progressWatched = Math.max(state.progressWatched, Number(video.duration) || 0);
+      sendProgress(video, videoId, true, true);
+    };
+    state.progressSeekingHandler = () => {
+      // A seek invalidates the previous position: the jump itself is not watched.
+      state.progressLastTime = NaN;
+    };
+    state.progressSeekedHandler = () => {
+      state.progressLastTime = Math.max(0, Number(video.currentTime) || 0);
+    };
+    state.progressRateHandler = () => {
+      state.progressLastTime = Math.max(0, Number(video.currentTime) || 0);
+    };
+
     video.addEventListener('timeupdate', state.progressHandler);
-    state.progressEndedHandler = () => sendProgress(video, videoId, true);
     video.addEventListener('ended', state.progressEndedHandler);
+    video.addEventListener('seeking', state.progressSeekingHandler);
+    video.addEventListener('seeked', state.progressSeekedHandler);
+    video.addEventListener('ratechange', state.progressRateHandler);
   }
 
   function bindSwitch(id, key) {
