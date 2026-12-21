@@ -231,6 +231,17 @@ msiexec /x "installer\dist\YtUnblock-Setup.msi" /qn REMOVEUSERDATA=1
 5. `%LOCALAPPDATA%\YtUnblock` не затрагивается, ярлыки пересоздаются по выбранным
    компонентам.
 
+**Проверка обновлений в Windows-приложении.** В настройках **«О программе»** есть
+поле «Источник обновлений» и кнопка **«Проверить обновления»**; тот же пункт есть в
+меню иконки в трее. Приложение запрашивает `update-windows.json` (поля
+`versionName`, `msiUrl`, `sha256`, `size`, `notes`), сравнивает версию, скачивает
+MSI, проверяет SHA-256 и запускает `msiexec` с повышением прав. Адрес источника
+можно задать в настройках или вшить при сборке:
+`.\installer\build.ps1 -Version 1.2.2 -UpdateFeedUrl https://.../update-windows.json`
+(пустое значение — адрес не задан; локальный сервер отдаёт фид по
+`/update-windows.json`). Для локального теста на этом ПК в сборку вшит
+`http://127.0.0.1:8080/update-windows.json`.
+
 Версия 1.2.2 обновляет установленные 1.0.0–1.2.0 (таблица `Upgrade`:
 `VersionMax=1.2.2` для старых версий) и блокирует даунгрейд
 (`DowngradeErrorMessage`). Основное изменение 1.2.2 — глобальный багфикс Windows и Android (стабильность, энергопотребление, безопасность, прокси/служба, загрузки); в 1.2.1 было исправление автоподбора:
@@ -409,7 +420,7 @@ android/                         Android-версия 1.2.2 (web-оболочк�
 
 | Ассет релиза | Размер | Откуда берётся |
 |---|---:|---|
-| `YtUnblock-Setup.msi` | 456,0 МБ (478 170 869 байт) | `installer\build.ps1` → `installer\dist\YtUnblock-Setup.msi` |
+| `YtUnblock-Setup.msi` | 456,0 МБ (478 191 349 байт) | `installer\build.ps1` → `installer\dist\YtUnblock-Setup.msi` |
 | `YtUnblock-android-1.2.2-web.apk` | 68,75 МБ (72 091 889 байт) | `android\YtUnblock\gradlew.bat :app:assembleWebRelease` → `android\dist\` |
 | `SHA256SUMS.txt` | — | генерируется `scripts\publish-github.ps1` |
 

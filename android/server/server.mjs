@@ -18,10 +18,17 @@ import { fileURLToPath } from 'node:url';
 
 const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ANDROID_DIR = path.resolve(SERVER_DIR, '..');
+const REPO_ROOT = path.resolve(ANDROID_DIR, '..');
 const DIST_DIR = path.join(ANDROID_DIR, 'dist');
 const PUBLIC_DIR = path.join(SERVER_DIR, 'public');
 const VERSION_CODES_PATH = path.join(SERVER_DIR, 'version-codes.json');
 const NOTES_PATH = path.join(SERVER_DIR, 'notes.json');
+// Windows installer artifacts live in installer\dist and are never read from
+// anywhere else. The only files ever served from there are MSI files listed in
+// update-windows.json (or the default YtUnblock-Setup.msi fallback).
+const WINDOWS_DIST_DIR = path.join(REPO_ROOT, 'installer', 'dist');
+const WINDOWS_UPDATE_FEED_NAME = 'update-windows.json';
+const WINDOWS_DEFAULT_MSI_NAME = 'YtUnblock-Setup.msi';
 
 const DEFAULT_PORT = 8080;
 const DEFAULT_HOST = '0.0.0.0';
@@ -31,6 +38,8 @@ const DEFAULT_HOST = '0.0.0.0';
 const DEFAULT_LAN_HOST = '192.168.1.100';
 const DEFAULT_NOTES = 'Обновление YtUnblock для Android.';
 const APK_CONTENT_TYPE = 'application/vnd.android.package-archive';
+const MSI_CONTENT_TYPE = 'application/x-msi';
+const MSI_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*\.msi$/i;
 const RANGE_UNSATISFIABLE = 'unsatisfiable';
 // A freshly built/copied APK may still be written to disk. Files whose mtime is
 // younger than this are ignored until they are stable.
@@ -213,6 +222,86 @@ function hashFileSha256(filePath) {
   });
 }
 
+// ---- Windows installer (MSI) helpers --------------------------------------
+
+/**
+ * An MSI file name must be a bare relative name (no path separators, no
+ * leading slash, no scheme/host) so it is safe both as a URL segment and as a
+ * name inside installer\dist, and on GitHub Releases where it is resolved
+ * relative to update-windows.json.
+ */
+export function isValidMsiName(name) {
+  if (typeof name !== 'string' || name.length === 0) return false;
+  if (name.includes('/') || name.includes('\\') || name.includes('\0')) return false;
+  if (name !== path.basename(name)) return false;
+  return MSI_NAME_RE.test(name);
+}
+
+/**
+ * Read and validate installer\dist\update-windows.json.
+ * @returns {Promise<{meta: {versionName: string, msiUrl: string, notes: string, sha256: string, size: number | null} | null, error: string | null}>}
+ */
+export async function readWindowsFeed(filePath) {
+  let text;
+  try {
+    text = await fsp.readFile(filePath, 'utf8');
+  } catch (error) {
+    return { meta: null, error: error && error.code ? error.code : String(error) };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(stripBom(text));
+  } catch (error) {
+    return { meta: null, error: 'invalid json' };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { meta: null, error: 'ожидается JSON-объект' };
+  }
+  const versionName = typeof parsed.versionName === 'string' ? parsed.versionName.trim() : '';
+  const msiUrl = typeof parsed.msiUrl === 'string' ? parsed.msiUrl.trim() : '';
+  if (!versionName) return { meta: null, error: 'versionName' };
+  if (!isValidMsiName(msiUrl)) return { meta: null, error: 'msiUrl' };
+  const notes = typeof parsed.notes === 'string' ? parsed.notes.trim() : '';
+  const rawSha = typeof parsed.sha256 === 'string' ? parsed.sha256.trim().toLowerCase() : '';
+  const sha256 = /^[0-9a-f]{64}$/.test(rawSha) ? rawSha : '';
+  const size = Number.isInteger(parsed.size) && parsed.size >= 0 ? parsed.size : null;
+  return { meta: { versionName, msiUrl, notes, sha256, size }, error: null };
+}
+
+/**
+ * Find a regular MSI file in windowsDistDir. Only directory entries found by
+ * readdir are considered (user input is never joined into a path); symlinks
+ * and directories are ignored.
+ */
+export async function findWindowsMsi(windowsDistDir, name) {
+  if (!isValidMsiName(name)) return null;
+  let entries;
+  try {
+    entries = await fsp.readdir(windowsDistDir, { withFileTypes: true });
+  } catch (error) {
+    if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return null;
+    throw error;
+  }
+  const target = name.toLowerCase();
+  const entry = entries.find((item) => item.isFile() && item.name.toLowerCase() === target);
+  if (!entry || !isValidMsiName(entry.name)) return null;
+  const filePath = path.join(windowsDistDir, entry.name);
+  let stat;
+  try {
+    stat = await fsp.stat(filePath);
+  } catch (error) {
+    if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return null;
+    throw error;
+  }
+  if (!stat.isFile()) return null;
+  return {
+    name: entry.name,
+    filePath,
+    size: stat.size,
+    mtimeMs: stat.mtimeMs,
+  };
+}
+
 // ---- Version codes and release notes --------------------------------------
 
 /**
@@ -360,12 +449,109 @@ export function escapeHtml(value) {
   return String(value).replace(/[&<>"']/g, (character) => HTML_ESCAPES[character]);
 }
 
+const SVG_COPY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" focusable="false"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+const SVG_CHECK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="m5 12 4 4L19 6"/></svg>';
+const SVG_ARROW = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>';
+const SVG_DOWNLOAD = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>';
+const SVG_WINDOWS = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" focusable="false"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8"/><path d="M12 16v4"/><path d="M12 8v4"/><path d="m10 10 2 2 2-2"/></svg>';
+
+/**
+ * Build the Windows download block. Every dynamic value is HTML-escaped here;
+ * the result is the only raw HTML inserted into the page template.
+ * @param {object | null} win
+ */
+export function renderWindowsSection(win) {
+  if (!win) {
+    return [
+      '<section class="card windows-card windows-card--empty" aria-labelledby="windows-title">',
+      '  <div class="section-head">',
+      '    <span class="section-icon" aria-hidden="true">', `      ${SVG_WINDOWS}`, '    </span>',
+      '    <div>',
+      '      <h2 id="windows-title">YtUnblock для Windows</h2>',
+      '      <p>Windows-сборка не найдена. Соберите MSI (installer\\build.ps1) — блок появится автоматически.</p>',
+      '    </div>',
+      '  </div>',
+      '</section>',
+    ].join('\n');
+  }
+
+  const version = escapeHtml(win.versionName);
+  const sha = escapeHtml(win.sha256);
+  const msiName = win.msiUrl;
+  const msiHref = `/${encodeURIComponent(msiName)}`;
+  const msiCode = escapeHtml(msiName);
+  const sizeMb = escapeHtml(formatSizeMb(win.size));
+  const sizeBytes = escapeHtml(formatSizeBytes(win.size));
+  const notesHtml = win.notes
+    ? `<div class="whats-new"><span class="release-label">Что нового в v${version}</span><p>${escapeHtml(win.notes)}</p></div>`
+    : '';
+
+  return [
+    '<section class="card windows-card" aria-labelledby="windows-title">',
+    '  <div class="card-head">',
+    '    <div>',
+    '      <h2 id="windows-title">YtUnblock для Windows</h2>',
+    `      <p class="card-sub">Версия ${version} · Windows 10/11 x64</p>`,
+    '    </div>',
+    '    <span class="head-icon" aria-hidden="true">', `      ${SVG_WINDOWS}`, '    </span>',
+    '  </div>',
+    '  <a class="download-btn" href="/download-windows" id="download-windows-link">',
+    '    <span class="btn-icon" aria-hidden="true">', `      ${SVG_DOWNLOAD}`, '    </span>',
+    '    <span class="btn-text">',
+    '      <strong>Скачать для Windows (MSI)</strong>',
+    `      <small>${sizeMb} · Windows 10/11 x64</small>`,
+    '    </span>',
+    '    <span class="btn-arrow" aria-hidden="true">', `      ${SVG_ARROW}`, '    </span>',
+    '  </a>',
+    '  <p class="trust-line">',
+    '    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="M12 3 5 6v5c0 4.4 2.9 8.4 7 10 4.1-1.6 7-5.6 7-10V6l-7-3Z"/><path d="m9 12 2 2 4-4"/></svg>',
+    '    Windows 10/11 x64. Если SmartScreen предупредит о неизвестном издателе, нажмите «Подробнее» → «Выполнить в любом случае».',
+    '  </p>',
+    notesHtml ? `  ${notesHtml}` : '',
+    '  <dl class="file-meta">',
+    '    <div class="meta-row">',
+    '      <dt>Размер</dt>',
+    `      <dd><strong>${sizeMb}</strong><span class="unit">${sizeBytes}</span></dd>`,
+    '    </div>',
+    '    <div class="meta-row meta-row--stack">',
+    '      <dt>SHA-256</dt>',
+    '      <dd>',
+    '        <div class="sha-panel">',
+    `          <code class="hash" id="win-sha256">${sha}</code>`,
+    '          <span class="copy">',
+    '            <button type="button" class="copy-button" command="--copy" commandfor="win-sha256" aria-label="Скопировать SHA-256 MSI">',
+    `              <span class="copy-icon copy-icon--copy" aria-hidden="true">${SVG_COPY}</span>`,
+    `              <span class="copy-icon copy-icon--check" aria-hidden="true">${SVG_CHECK}</span>`,
+    '              <span class="copy-text">Копировать</span>',
+    '            </button>',
+    '            <span class="tip" role="status"></span>',
+    '          </span>',
+    '        </div>',
+    '      </dd>',
+    '    </div>',
+    '  </dl>',
+    '  <div class="endpoint-links">',
+    '    <a class="endpoint-link" href="/update-windows.json">',
+    '      <span class="method">GET</span>',
+    '      <code>/update-windows.json</code>',
+    `      <span class="link-arrow" aria-hidden="true">${SVG_ARROW}</span>`,
+    '    </a>',
+    `    <a class="endpoint-link" href="${escapeHtml(msiHref)}">`,
+    '      <span class="method">MSI</span>',
+    `      <code>${msiCode}</code>`,
+    `      <span class="link-arrow" aria-hidden="true">${SVG_ARROW}</span>`,
+    '    </a>',
+    '  </div>',
+    '</section>',
+  ].filter((line) => line !== '').join('\n');
+}
+
 /**
  * Fill the static page template. Every dynamic value is HTML-escaped.
  * @param {string} template
- * @param {{apk: object | null, lanHost: string, port: number}} context
+ * @param {{apk: object | null, lanHost: string, port: number, windows?: object | null}} context
  */
-export function renderPage(template, { apk, lanHost, port }) {
+export function renderPage(template, { apk, lanHost, port, windows = null }) {
   const apkUrl = apk ? `/${encodeURIComponent(apk.name)}` : '';
   const buildDate = apk ? new Date(apk.mtimeMs) : null;
   const hasApk = Boolean(apk);
@@ -386,7 +572,10 @@ export function renderPage(template, { apk, lanHost, port }) {
     LAN_URL: `http://${lanHost}:${port}/`,
   };
 
-  return template.replace(/\{\{([A-Z0-9_]+)\}\}/g, (match, key) => (
+  // The Windows block is pre-rendered with all dynamic values already escaped.
+  const windowsSection = renderWindowsSection(windows);
+  const withWindows = template.replace(/\{\{WINDOWS_SECTION\}\}/g, () => windowsSection);
+  return withWindows.replace(/\{\{([A-Z0-9_]+)\}\}/g, (match, key) => (
     Object.hasOwn(tokens, key) ? escapeHtml(tokens[key]) : match
   ));
 }
@@ -441,6 +630,7 @@ export function createApp(options = {}) {
   })();
   const config = {
     distDir: options.distDir ? path.resolve(options.distDir) : DIST_DIR,
+    windowsDistDir: options.windowsDistDir ? path.resolve(options.windowsDistDir) : WINDOWS_DIST_DIR,
     publicDir: options.publicDir ? path.resolve(options.publicDir) : PUBLIC_DIR,
     versionCodesPath: options.versionCodesPath ? path.resolve(options.versionCodesPath) : VERSION_CODES_PATH,
     notesPath: options.notesPath ? path.resolve(options.notesPath) : NOTES_PATH,
@@ -562,11 +752,89 @@ export function createApp(options = {}) {
     };
   }
 
+  /**
+   * Resolve the Windows feed and MSI file.
+   * - Valid feed + existing MSI named in feed -> both returned.
+   * - Missing/invalid feed -> the default MSI name may still be downloaded
+   *   directly, but meta is null so /update-windows.json returns 503.
+   * - Valid feed whose MSI is missing -> candidate is null (no fallback to a
+   *   different MSI that the feed does not describe).
+   */
+  async function getWindowsPackage() {
+    const feedPath = path.join(config.windowsDistDir, WINDOWS_UPDATE_FEED_NAME);
+    const { meta, error } = await readWindowsFeed(feedPath);
+    if (meta) {
+      const candidate = await findWindowsMsi(config.windowsDistDir, meta.msiUrl);
+      return { meta, candidate, error: candidate ? null : 'msi_missing' };
+    }
+    const candidate = await findWindowsMsi(config.windowsDistDir, WINDOWS_DEFAULT_MSI_NAME);
+    return { meta: null, candidate, error: error || 'feed_missing' };
+  }
+
+  /**
+   * Actual update manifest for Windows: the metadata file is re-validated
+   * against the real MSI on disk, so a stale size/sha256 after a rebuild is
+   * replaced by fresh values (the SHA-256 is cached by mtime+size).
+   */
+  async function getWindowsUpdate() {
+    let pkg;
+    try {
+      pkg = await getWindowsPackage();
+    } catch (error) {
+      warnOnce(
+        `windows-read-error:${error && error.message ? error.message : error}`,
+        `[YtUnblock] Не удалось прочитать Windows-сборку: ${error && error.message ? error.message : error}`,
+      );
+      return null;
+    }
+    if (!pkg.meta || !pkg.candidate) {
+      if (pkg.meta && !pkg.candidate) {
+        warnOnce(
+          'windows-msi-missing',
+          `[YtUnblock] update-windows.json указывает на ${pkg.meta.msiUrl}, но файл не найден в installer\\dist — /update-windows.json вернёт 503.`,
+        );
+      }
+      return null;
+    }
+    let sha256;
+    try {
+      sha256 = await getSha256(pkg.candidate);
+    } catch (error) {
+      warnOnce(
+        `windows-hash-error:${error && error.message ? error.message : error}`,
+        `[YtUnblock] Не удалось вычислить SHA-256 MSI (${error && error.message ? error.message : error}); /update-windows.json вернёт 503.`,
+      );
+      return null;
+    }
+    if (
+      (pkg.meta.sha256 && pkg.meta.sha256 !== sha256)
+      || (pkg.meta.size !== null && pkg.meta.size !== pkg.candidate.size)
+    ) {
+      warnOnce(
+        `windows-feed-stale:${pkg.candidate.mtimeMs}:${pkg.candidate.size}`,
+        '[YtUnblock] update-windows.json устарел (размер/SHA-256 не совпадают с MSI); отдаются актуальные значения. Пересоберите MSI, чтобы обновить файл.',
+      );
+    }
+    return {
+      versionName: pkg.meta.versionName,
+      msiUrl: pkg.candidate.name,
+      sha256,
+      size: pkg.candidate.size,
+      notes: pkg.meta.notes,
+    };
+  }
+
   async function handlePage(req, res) {
     const apk = await getLatestApk();
+    let windows = null;
+    try {
+      windows = await getWindowsUpdate();
+    } catch (error) {
+      console.warn(`[YtUnblock] Windows-блок недоступен: ${error && error.message ? error.message : error}`);
+    }
     const template = await fsp.readFile(path.join(config.publicDir, 'index.html'), 'utf8');
     const port = typeof config.port === 'function' ? config.port() : config.port;
-    const html = renderPage(template, { apk, lanHost: config.lanHost, port });
+    const html = renderPage(template, { apk, lanHost: config.lanHost, port, windows });
     send(req, res, 200, {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',
@@ -599,6 +867,24 @@ export function createApp(options = {}) {
     });
   }
 
+  async function handleWindowsUpdateJson(req, res) {
+    const update = await getWindowsUpdate();
+    if (!update) {
+      sendJson(req, res, 503, {
+        error: 'windows_update_unavailable',
+        message: 'Windows-сборка (MSI) или update-windows.json ещё не готовы; обновление временно не предлагается.',
+      });
+      return;
+    }
+    sendJson(req, res, 200, {
+      versionName: update.versionName,
+      msiUrl: update.msiUrl,
+      sha256: update.sha256,
+      size: update.size,
+      notes: update.notes,
+    });
+  }
+
   async function handleDownload(req, res) {
     const candidate = await findLatestCandidate();
     if (!candidate) {
@@ -611,10 +897,22 @@ export function createApp(options = {}) {
     });
   }
 
-  async function serveApk(req, res, candidate) {
+  async function handleDownloadWindows(req, res) {
+    const pkg = await getWindowsPackage();
+    if (!pkg.candidate) {
+      sendText(req, res, 404, 'Windows-сборка (MSI) ещё не найдена в installer\\dist.\n');
+      return;
+    }
+    send(req, res, 302, {
+      Location: `/${encodeURIComponent(pkg.candidate.name)}`,
+      'Cache-Control': 'no-store',
+    });
+  }
+
+  async function serveBinaryFile(req, res, candidate, contentType) {
     const headers = {
       ...BASE_HEADERS,
-      'Content-Type': APK_CONTENT_TYPE,
+      'Content-Type': contentType,
       'Content-Disposition': `attachment; filename="${candidate.name}"`,
       'Accept-Ranges': 'bytes',
       'Cache-Control': 'no-cache',
@@ -655,6 +953,41 @@ export function createApp(options = {}) {
         res.destroy();
       }
     });
+  }
+
+  async function serveApk(req, res, candidate) {
+    await serveBinaryFile(req, res, candidate, APK_CONTENT_TYPE);
+  }
+
+  async function handleWindowsMsiFile(req, res, pathname) {
+    let requestedName;
+    try {
+      requestedName = decodeURIComponent(pathname.slice(1));
+    } catch {
+      sendText(req, res, 400, 'Некорректный путь запроса.\n');
+      return;
+    }
+    if (
+      !requestedName
+      || requestedName.includes('/')
+      || requestedName.includes('\\')
+      || requestedName.includes('\0')
+      || requestedName !== path.basename(requestedName)
+      || !isValidMsiName(requestedName)
+    ) {
+      sendText(req, res, 404, '404 — страница не найдена.\n');
+      return;
+    }
+    // Only the MSI named in update-windows.json (or the default
+    // YtUnblock-Setup.msi when no feed exists) is ever served; the path is
+    // built from a readdir entry, never from the request string.
+    const pkg = await getWindowsPackage();
+    const candidate = pkg.candidate;
+    if (!candidate || candidate.name.toLowerCase() !== requestedName.toLowerCase()) {
+      sendText(req, res, 404, '404 — MSI не найден.\n');
+      return;
+    }
+    await serveBinaryFile(req, res, candidate, MSI_CONTENT_TYPE);
   }
 
   async function handleApkFile(req, res, pathname) {
@@ -715,10 +1048,24 @@ export function createApp(options = {}) {
         await handlePage(req, res);
       } else if (pathname === '/update.json') {
         await handleUpdateJson(req, res);
+      } else if (pathname === '/update-windows.json') {
+        await handleWindowsUpdateJson(req, res);
       } else if (pathname === '/download') {
         await handleDownload(req, res);
+      } else if (pathname === '/download-windows') {
+        await handleDownloadWindows(req, res);
       } else if (pathname === '/health') {
-        sendJson(req, res, 200, { ok: true });
+        const pkg = await getWindowsPackage();
+        sendJson(req, res, 200, {
+          ok: true,
+          windows: {
+            available: Boolean(pkg.meta && pkg.candidate),
+            versionName: pkg.meta && pkg.candidate ? pkg.meta.versionName : null,
+            msiUrl: pkg.candidate ? pkg.candidate.name : null,
+          },
+        });
+      } else if (pathname.toLowerCase().endsWith('.msi')) {
+        await handleWindowsMsiFile(req, res, pathname);
       } else {
         await handleApkFile(req, res, pathname);
       }
@@ -906,6 +1253,18 @@ async function printStartupInfo({ port, lanHost, host = DEFAULT_HOST }) {
     console.log('  HOST=127.0.0.1, чтобы страница была доступна только с этого ПК.');
   }
   console.log(`  update.json: ${localUrl}update.json`);
+  try {
+    const { meta } = await readWindowsFeed(path.join(WINDOWS_DIST_DIR, WINDOWS_UPDATE_FEED_NAME));
+    const candidate = await findWindowsMsi(WINDOWS_DIST_DIR, meta ? meta.msiUrl : WINDOWS_DEFAULT_MSI_NAME);
+    if (candidate) {
+      const versionText = meta ? `v${meta.versionName}` : 'версия не указана';
+      console.log(`  Windows MSI: ${localUrl}${encodeURIComponent(candidate.name)} (${versionText}, ${formatSizeMb(candidate.size)})`);
+    } else {
+      console.log('  Windows MSI: не найден в installer\\dist');
+    }
+  } catch (error) {
+    console.warn(`Не удалось проверить Windows-сборку: ${error && error.message ? error.message : error}`);
+  }
   console.log('');
 
   let candidates = [];

@@ -410,6 +410,23 @@
       settingsRow('Включать обход при старте', 'Применится при следующем запуске', switchButton('ytub-autostart', 'Включать обход при старте', false))
     ]);
 
+    const updateUrlInput = h('input', {
+      class: 'ytub-url',
+      id: 'ytub-update-url',
+      type: 'url',
+      placeholder: 'http://.../update-windows.json',
+      'aria-label': 'Источник обновлений',
+      spellcheck: 'false',
+      autocomplete: 'off',
+      inputmode: 'url'
+    });
+    const updateStatusEl = h('div', {
+      class: 'ytub-update-status',
+      id: 'ytub-update-status',
+      role: 'status',
+      'aria-live': 'polite'
+    });
+
     const about = h('section', { class: 'ytub-section' }, [
       h('h2', { text: 'О программе' }),
       h('div', { class: 'ytub-about' }, [
@@ -417,6 +434,16 @@
         aboutRow('WebView2', 'ytub-wv'),
         aboutRow('.NET', 'ytub-net')
       ]),
+      h('div', { class: 'ytub-update' }, [
+        h('label', { class: 'ytub-update-label', for: 'ytub-update-url', text: 'Источник обновлений' }),
+        updateUrlInput,
+        h('div', { class: 'ytub-desc', text: 'Адрес update-windows.json. Пустое поле — адрес из сборки.' })
+      ]),
+      h('button', { class: 'ytub-action', id: 'ytub-check-update', type: 'button' }, [
+        'Проверить обновления',
+        h('span', { text: 'Скачает и установит новую версию, если она есть' })
+      ]),
+      updateStatusEl,
       h('p', {
         class: 'ytub-license',
         text: 'Приложение распространяется по MIT. WinDivert — LGPL. Обход построен на zapret (winws).'
@@ -511,7 +538,7 @@
     ]);
     const footer = h('footer', { class: 'ytub-foot' }, [
       h('span', { id: 'ytub-foot-status', text: 'Готово' }),
-      h('span', { text: 'YtUnblock 1.0 · MIT' })
+      h('span', { id: 'ytub-foot-version', text: 'YtUnblock · MIT' })
     ]);
     const toastEl = h('div', {
       class: 'ytub-toast',
@@ -817,6 +844,8 @@
     .ytub-action span { font-size: 11.5px; color: #aaa; }
     .ytub-action:hover { background: #272727; border-color: #454545; }
     .ytub-action:focus-visible { outline: 2px solid #3ea6ff; outline-offset: 2px; }
+    .ytub-action:disabled { opacity: .45; cursor: default; }
+    .ytub-action:disabled:hover { background: #1b1b1b; border-color: #303030; }
 
     .ytub-switch {
       position: relative; flex: 0 0 40px;
@@ -871,6 +900,23 @@
     .ytub-about { display: flex; flex-direction: column; padding: 8px 0 2px; }
     .ytub-aboutrow { display: flex; justify-content: space-between; gap: 16px; padding: 5px 0; font-size: 12.5px; color: #aaa; }
     .ytub-aboutrow span:last-child { color: #f1f1f1; font-variant-numeric: tabular-nums; }
+    .ytub-update { display: flex; flex-direction: column; gap: 6px; padding: 10px 0 12px; }
+    .ytub-update-label { font-size: 12.5px; color: #f1f1f1; }
+    .ytub-url {
+      width: 100%; height: 34px;
+      padding: 0 10px;
+      background: #272727; color: #f1f1f1;
+      border: 1px solid #303030; border-radius: 8px;
+      font-family: inherit; font-size: 12.5px;
+    }
+    .ytub-url::placeholder { color: #7a7a7a; }
+    .ytub-url:hover { border-color: #454545; }
+    .ytub-url:focus-visible { outline: 2px solid #3ea6ff; outline-offset: 2px; }
+    .ytub-update + .ytub-action { margin-top: 0; margin-bottom: 8px; }
+    .ytub-update-status { min-height: 17px; margin: 0 0 8px; font-size: 12px; line-height: 17px; color: #aaa; overflow-wrap: anywhere; }
+    .ytub-update-status[data-kind="busy"] { color: #ddd0a1; }
+    .ytub-update-status[data-kind="ok"] { color: #b9d8c4; }
+    .ytub-update-status[data-kind="error"] { color: #d9b1b1; }
     .ytub-license { margin: 12px 0 12px; font-size: 11.5px; line-height: 16px; color: #8f8f8f; }
 
     .ytub-foot {
@@ -4230,6 +4276,34 @@
       });
     }
 
+    const updateUrlInput = shadow.getElementById('ytub-update-url');
+    if (updateUrlInput) {
+      const commitUpdateUrl = () => {
+        const value = String(updateUrlInput.value || '').trim();
+        updateUrlInput.value = value;
+        post({ type: 'ytunblock:set', key: 'updateFeedUrl', value });
+      };
+      updateUrlInput.addEventListener('change', commitUpdateUrl);
+      updateUrlInput.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          updateUrlInput.blur();
+        }
+      });
+    }
+
+    const checkUpdateButton = shadow.getElementById('ytub-check-update');
+    if (checkUpdateButton) {
+      checkUpdateButton.addEventListener('click', () => {
+        if (checkUpdateButton.disabled) {
+          return;
+        }
+        checkUpdateButton.disabled = true;
+        applyUpdateStatus('Проверяем обновления…');
+        post({ type: 'ytunblock:action', action: 'checkUpdate' });
+      });
+    }
+
     sheet.addEventListener('keydown', (event) => {
       event.stopPropagation();
 
@@ -4544,6 +4618,50 @@
     if (net) {
       net.textContent = app.dotnet || '—';
     }
+
+    const footVersion = shadow.getElementById('ytub-foot-version');
+    if (footVersion && app.version) {
+      const text = `YtUnblock ${app.version} · MIT`;
+      if (footVersion.textContent !== text) {
+        footVersion.textContent = text;
+      }
+    }
+
+    const feedInput = shadow.getElementById('ytub-update-url');
+    const feedUrl = typeof data.updateFeedUrl === 'string' ? data.updateFeedUrl : '';
+    if (feedInput && shadow.activeElement !== feedInput && feedInput.value !== feedUrl) {
+      feedInput.value = feedUrl;
+    }
+  }
+
+  const UPDATE_BUSY_PREFIXES = [
+    'Проверяем обновления…',
+    'Скачивание обновления…',
+    'Проверяем контрольную сумму…',
+    'Запускаем установщик…'
+  ];
+  const UPDATE_ERROR_PREFIXES = ['Не удалось', 'Адрес обновлений не задан'];
+  const UPDATE_OK_PREFIXES = ['У вас последняя версия', 'Установщик обновления запущен'];
+
+  // Called from C# (window.__ytubUpdateStatus(jsonString)); never touches state.data,
+  // so a coalesced applyState push does not reset the updater status line.
+  function applyUpdateStatus(text) {
+    const message = String(text == null ? '' : text);
+    if (!shadow) {
+      return;
+    }
+    const statusEl = shadow.getElementById('ytub-update-status');
+    if (statusEl) {
+      const busy = UPDATE_BUSY_PREFIXES.some((prefix) => message.startsWith(prefix));
+      const bad = UPDATE_ERROR_PREFIXES.some((prefix) => message.startsWith(prefix));
+      const good = UPDATE_OK_PREFIXES.some((prefix) => message.startsWith(prefix));
+      statusEl.textContent = message;
+      statusEl.dataset.kind = busy ? 'busy' : (bad ? 'error' : (good ? 'ok' : ''));
+    }
+    const button = shadow.getElementById('ytub-check-update');
+    if (button) {
+      button.disabled = UPDATE_BUSY_PREFIXES.some((prefix) => message.startsWith(prefix));
+    }
   }
 
   function renderToast(data) {
@@ -4627,6 +4745,10 @@
       post({ type: 'ytunblock:hello' });
     }, 350);
   }
+
+  window.__ytubUpdateStatus = function (text) {
+    applyUpdateStatus(text);
+  };
 
   window.YtUnblock = {
     open,

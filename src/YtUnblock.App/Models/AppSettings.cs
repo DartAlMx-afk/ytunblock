@@ -119,6 +119,13 @@ public sealed class AppSettings
     [JsonPropertyName("deleteWatchedDownloads")]
     public bool DeleteWatchedDownloads { get; set; }
 
+    /// <summary>
+    /// URL of update-windows.json. Empty means "use the build-time default"
+    /// (AssemblyMetadata UpdateFeedUrl); both empty means updates are not configured.
+    /// </summary>
+    [JsonPropertyName("updateFeedUrl")]
+    public string UpdateFeedUrl { get; set; } = "";
+
     public AppSettings Clone() => (AppSettings)MemberwiseClone();
 
     public static AppSettings CreateDefault() => new()

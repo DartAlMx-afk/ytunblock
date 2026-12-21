@@ -48,6 +48,7 @@ public partial class MainWindow : Window
     private readonly SettingsStore _settingsStore;
     private readonly DeferredStore _deferred;
     private readonly DownloadService _downloads;
+    private readonly UpdateService _updates;
     private readonly LocalMediaServer _media;
     private readonly WinwsController _winws;
     private readonly IpPinService _ipPin;
@@ -99,6 +100,7 @@ public partial class MainWindow : Window
     private OverlayMode _overlayMode;
     private CancellationTokenSource? _probeCts;
     private CancellationTokenSource? _navRetryCts;
+    private readonly CancellationTokenSource _updateCts = new();
     private WinForms.NotifyIcon? _tray;
     private WinForms.ToolStripMenuItem? _trayToggle;
     private BypassMonitor? _monitor;
@@ -149,6 +151,7 @@ public partial class MainWindow : Window
         _ipPin = new IpPinService(_log);
         _profiles = new AutotuneProfileStore(_log);
         _autotune = new AutotuneService(_log, _winws, _profiles, () => _proxy?.ResetEndpointHealth());
+        _updates = new UpdateService(_log);
 
         // The single loopback proxy must exist before yt-dlp is ever invoked and
         // before WebView2 starts. It is also the measurement path in pin mode.
@@ -1198,6 +1201,38 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (key == "updateFeedUrl")
+        {
+            if (!root.TryGetProperty("value", out var urlElement)
+                || urlElement.ValueKind != JsonValueKind.String)
+            {
+                return;
+            }
+
+            var rawUrl = (urlElement.GetString() ?? "").Trim();
+            if (rawUrl.Length > 2048
+                || (rawUrl.Length > 0 && !UpdateService.TryValidateFeedUrl(rawUrl, out _)))
+            {
+                SetToast("Адрес обновлений должен начинаться с http:// или https://.");
+                _log.Warn("Setting updateFeedUrl rejected: invalid URL");
+                await PushStateAsync();
+                return;
+            }
+
+            _settings.UpdateFeedUrl = rawUrl;
+            _settingsStore.Save(_settings);
+            // Never log the URL itself: it may contain a token.
+            _log.Info(rawUrl.Length > 0
+                ? "Setting updateFeedUrl = custom"
+                : "Setting updateFeedUrl cleared (build default is used)");
+            SetToast(rawUrl.Length > 0
+                ? "Источник обновлений сохранён."
+                : "Источник обновлений сброшен к значению из сборки.");
+            UpdateStatusUi();
+            await PushStateAsync();
+            return;
+        }
+
         if (!root.TryGetProperty("value", out var valueElement)
             || valueElement.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
         {
@@ -1295,6 +1330,78 @@ public partial class MainWindow : Window
             case "importFirefox":
                 await ImportFirefoxAsync();
                 break;
+
+            case "checkUpdate":
+                // Manual check only; runs in the background so the message pump stays free.
+                _ = CheckForUpdatesAsync();
+                break;
+        }
+    }
+
+    /// <summary>
+    /// Manual update flow shared by the settings button and the tray menu. All failures are
+    /// handled inside UpdateService (dialog + log); this wrapper only guards against the unexpected.
+    /// </summary>
+    private async Task CheckForUpdatesAsync()
+    {
+        if (_exitRequested || _cleanupDone)
+        {
+            return;
+        }
+
+        try
+        {
+            await _updates.CheckAndUpdateAsync(this, _settings, PostUpdateStatus, _updateCts.Token);
+        }
+        catch (Exception ex)
+        {
+            _log.Error("Update check failed unexpectedly", ex);
+        }
+    }
+
+    /// <summary>Pushes the updater status line into the in-page about section.</summary>
+    private void PostUpdateStatus(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return;
+        }
+
+        if (Dispatcher.CheckAccess())
+        {
+            if (!_exitRequested && !_cleanupDone)
+            {
+                _ = PostUpdateStatusAsync(text);
+            }
+
+            return;
+        }
+
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (!_exitRequested && !_cleanupDone)
+            {
+                _ = PostUpdateStatusAsync(text);
+            }
+        }));
+    }
+
+    private async Task PostUpdateStatusAsync(string text)
+    {
+        try
+        {
+            var core = Browser.CoreWebView2;
+            if (core is null)
+            {
+                return;
+            }
+
+            var literal = JsonSerializer.Serialize(text);
+            await core.ExecuteScriptAsync($"window.__ytubUpdateStatus&&window.__ytubUpdateStatus({literal});");
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"Update status dispatch failed: {ex.GetType().Name}: {ex.Message}");
         }
     }
 
@@ -3041,11 +3148,12 @@ public partial class MainWindow : Window
         {
             app = new
             {
-                version = typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "1.0.0",
+                version = UpdateService.CurrentVersionText,
                 webview2 = Browser.CoreWebView2?.Environment.BrowserVersionString ?? "—",
                 dotnet = Environment.Version.ToString(),
                 settingsPath = _settingsStore.SettingsPath
             },
+            updateFeedUrl = UpdateService.EffectiveFeedUrl(_settings),
             status = new { kind, label, detail },
             strategy = new { id = selected?.Id ?? _settings.StrategyId, name = selected?.Name ?? "" },
             strategies,
@@ -3251,6 +3359,7 @@ public partial class MainWindow : Window
                 _trayToggle = new WinForms.ToolStripMenuItem("Выключить обход");
                 _trayToggle.Click += (_, _) => Dispatcher.Invoke(() => _ = ToggleBypassAsync());
                 menu.Items.Add(_trayToggle);
+                menu.Items.Add("Проверить обновления", null, (_, _) => Dispatcher.Invoke(() => _ = CheckForUpdatesAsync()));
                 menu.Items.Add(new WinForms.ToolStripSeparator());
                 menu.Items.Add("Выход", null, (_, _) => Dispatcher.Invoke(ExitFromTray));
 
@@ -4729,6 +4838,15 @@ public partial class MainWindow : Window
         catch (ObjectDisposedException)
         {
             // navigation retry already finished
+        }
+
+        try
+        {
+            _updateCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // update check already finished
         }
 
         _statusTimer.Stop();

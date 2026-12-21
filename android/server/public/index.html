@@ -432,6 +432,20 @@
       background: linear-gradient(180deg, #161619 0%, #131316 38%);
     }
 
+    .windows-card {
+      margin-top: 16px;
+      padding: 22px;
+    }
+
+    .windows-card .download-btn { margin-top: 16px; }
+
+    .windows-card--empty {
+      border-style: dashed;
+      background: var(--surface);
+    }
+
+    .windows-card--empty .section-icon { color: #b8b8c4; }
+
     .card-head {
       display: flex;
       align-items: flex-start;
@@ -1182,6 +1196,7 @@
       .download-card,
       .feature-card,
       .info-card,
+      .windows-card,
       .update-card { padding: 26px 28px; }
 
       .card-head h2 { font-size: 1.5rem; }
@@ -1362,6 +1377,8 @@
         </div>
       </section>
 
+      {{WINDOWS_SECTION}}
+
       <section class="card feature-card" aria-labelledby="features-title">
         <h2 id="features-title">YouTube без браузерной обвязки</h2>
         <p>Привычный YouTube открывается сразу внутри приложения. Экран остаётся за видео, а нужные функции — под рукой.</p>
@@ -1481,7 +1498,7 @@
     </main>
 
     <footer class="footer">
-      <span>YtUnblock · Android</span>
+      <span>YtUnblock · Android и Windows</span>
       <span>Страница работает без внешних CDN и трекеров</span>
     </footer>
   </div>

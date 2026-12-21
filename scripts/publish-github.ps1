@@ -16,10 +16,16 @@
          it explains what to do and exits with code 2);
       4. requires a clean `main` branch, creates the repository from local
          `main` if `origin` is missing, otherwise pushes `main`;
-      5. creates a DRAFT GitHub Release for -Tag, uploads the MSI, the APK and
+      5. creates a DRAFT GitHub Release for -Tag, uploads the MSI, the APK,
+         update-windows.json (Windows update feed from installer\dist),
+         update.json (Android update feed generated from the APK) and
          SHA256SUMS.txt, and only then publishes it with
          `gh release edit --draft=false`. If the release is already published
          the script stops without touching it.
+
+    Both update manifests use relative file names (msiUrl/apkUrl), so clients
+    resolve them next to /releases/latest/download/update-windows.json and
+    /releases/latest/download/update.json.
 
     The assets are large, so the upload can take a while.
 
@@ -82,6 +88,9 @@ if ([string]::IsNullOrWhiteSpace($NotesFile)) {
 }
 
 $Msi = Join-Path $Root 'installer\dist\YtUnblock-Setup.msi'
+$WindowsFeed = Join-Path $Root 'installer\dist\update-windows.json'
+$VersionCodesFile = Join-Path $Root 'android\server\version-codes.json'
+$AndroidNotesFile = Join-Path $Root 'android\server\notes.json'
 $Apk = Join-Path $Root "android\dist\YtUnblock-android-$version-web.apk"
 $Title = "YtUnblock $version"
 
@@ -126,6 +135,17 @@ function Get-NotesHash([string]$Text, [string]$FileName) {
         $match = [regex]::Match($line, '`([0-9A-Fa-f]{64})`')
         if ($match.Success) { return $match.Groups[1].Value.ToUpperInvariant() }
     }
+    return $null
+}
+
+function Get-JsonMapValue([string]$Path, [string]$Key) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    try {
+        $map = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+        $property = $map.PSObject.Properties[$Key]
+        if ($null -ne $property) { return $property.Value }
+    }
+    catch { }
     return $null
 }
 
@@ -236,18 +256,19 @@ try {
 
     # ---- 1. local artifacts exist -------------------------------------------
     $missing = @()
-    foreach ($file in @($Msi, $Apk, $NotesFile)) {
+    foreach ($file in @($Msi, $WindowsFeed, $Apk, $NotesFile)) {
         if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { $missing += $file }
     }
     if ($missing.Count -gt 0) {
         $list = ($missing | ForEach-Object { '  ' + $_ }) -join "`n"
-        Stop-WithMessage "Не найдены обязательные файлы:`n$list`nСоберите MSI/APK и проверьте описание релиза, затем повторите запуск. Изменения не вносились."
+        Stop-WithMessage "Не найдены обязательные файлы:`n$list`nСоберите MSI (build.ps1 создаёт installer\dist\update-windows.json) и APK, проверьте описание релиза, затем повторите запуск. Изменения не вносились."
     }
 
     $msiSize = (Get-Item -LiteralPath $Msi).Length
     $apkSize = (Get-Item -LiteralPath $Apk).Length
     Write-Host ("  MSI: {0} ({1:N1} МБ)" -f (Split-Path -Leaf $Msi), ($msiSize / 1MB))
     Write-Host ("  APK: {0} ({1:N1} МБ)" -f (Split-Path -Leaf $Apk), ($apkSize / 1MB))
+    Write-Host ("  Windows-фид: {0}" -f $WindowsFeed)
     Write-Host ("  Описание релиза: {0}" -f $NotesFile)
 
     # ---- 2. MSI version via Windows Installer COM ---------------------------
@@ -356,13 +377,108 @@ try {
         }
     }
 
-    # ---- 7. SHA256SUMS.txt (temporary, not committed) ------------------------
+    # ---- 6b. Windows update feed (installer\dist\update-windows.json) -------
+    try {
+        $windowsFeedText = Get-Content -LiteralPath $WindowsFeed -Raw -Encoding UTF8
+        $windowsFeedJson = $windowsFeedText | ConvertFrom-Json
+    }
+    catch {
+        Stop-WithMessage ("Не удалось прочитать {0} как JSON: {1}`nПересоберите MSI через installer\build.ps1." -f $WindowsFeed, $_.Exception.Message)
+    }
+    if ($null -eq $windowsFeedJson -or $windowsFeedJson -isnot [pscustomobject]) {
+        Stop-WithMessage 'update-windows.json должен содержать JSON-объект. Пересоберите MSI через installer\build.ps1.'
+    }
+    $winFeedVersion = [string]$windowsFeedJson.versionName
+    $winFeedMsiUrl = [string]$windowsFeedJson.msiUrl
+    $winFeedSha = ([string]$windowsFeedJson.sha256).Trim().ToLowerInvariant()
+    $winFeedNotes = [string]$windowsFeedJson.notes
+    $winFeedSizeRaw = $windowsFeedJson.size
+    if ($winFeedVersion -ne $version) {
+        Stop-WithMessage ("update-windows.json: versionName '{0}' не совпадает с тегом {1}. Пересоберите MSI: installer\build.ps1 -Version {2}." -f $winFeedVersion, $Tag, $version)
+    }
+    if ($winFeedMsiUrl -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*\.msi$') {
+        Stop-WithMessage ("update-windows.json: msiUrl '{0}' должен быть относительным именем файла вида 'YtUnblock-Setup.msi' (без http(s)://, приватных IP, ведущего слэша и каталогов)." -f $winFeedMsiUrl)
+    }
+    if ($winFeedMsiUrl -ne (Split-Path -Leaf $Msi)) {
+        Stop-WithMessage ("update-windows.json: msiUrl '{0}' не совпадает с именем загружаемого MSI ({1})." -f $winFeedMsiUrl, (Split-Path -Leaf $Msi))
+    }
+    if ($winFeedSha -notmatch '^[0-9a-f]{64}$') {
+        Stop-WithMessage 'update-windows.json: sha256 должен состоять из 64 hex-символов. Пересоберите MSI через installer\build.ps1.'
+    }
+    if ($winFeedSha -ne $msiHash.ToLowerInvariant()) {
+        Stop-WithMessage ("update-windows.json устарел: sha256 ({0}) не совпадает с MSI ({1}). Пересоберите MSI (build.ps1 создаёт update-windows.json заново)." -f $winFeedSha, $msiHash.ToLowerInvariant())
+    }
+    $winFeedSize = [int64]0
+    if ($null -eq $winFeedSizeRaw -or -not [int64]::TryParse([string]$winFeedSizeRaw, [ref]$winFeedSize) -or $winFeedSize -ne [int64]$msiSize) {
+        Stop-WithMessage ("update-windows.json устарел: size ({0}) не совпадает с MSI ({1} байт). Пересоберите MSI (build.ps1 создаёт update-windows.json заново)." -f $winFeedSizeRaw, $msiSize)
+    }
+    if ([string]::IsNullOrWhiteSpace($winFeedNotes)) {
+        Write-Host '  ВНИМАНИЕ: notes в update-windows.json пустые.' -ForegroundColor Yellow
+    }
+    Write-Host ("  update-windows.json: версия {0}, msiUrl {1} (относительный), SHA-256 и размер совпадают с MSI" -f $winFeedVersion, $winFeedMsiUrl)
+
+    # ---- 6c. Android update feed for GitHub Releases (update.json) -----------
     $tempDir = Join-Path $env:TEMP ('ytunblock-release-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
+
+    $resolvedVersionCode = $null
+    $parsedCode = [int64]0
+    if (-not [string]::IsNullOrWhiteSpace($apkVersionCode) -and $apkVersionCode -match '^\d+$' -and
+        [int64]::TryParse($apkVersionCode, [ref]$parsedCode) -and $parsedCode -gt 0) {
+        $resolvedVersionCode = [int]$parsedCode
+    }
+    if ($null -eq $resolvedVersionCode) {
+        $mappedCode = Get-JsonMapValue -Path $VersionCodesFile -Key $version
+        if ($null -ne $mappedCode -and ([string]$mappedCode) -match '^\d+$') {
+            $parsedCode = [int64]0
+            if ([int64]::TryParse([string]$mappedCode, [ref]$parsedCode) -and $parsedCode -gt 0) {
+                $resolvedVersionCode = [int]$parsedCode
+            }
+        }
+    }
+    if ($null -eq $resolvedVersionCode) {
+        Stop-WithMessage ("Не удалось определить versionCode APK для версии {0}: aapt2 недоступен, а в android\server\version-codes.json нет записи. Добавьте версию в version-codes.json." -f $version)
+    }
+    $androidNotes = [string](Get-JsonMapValue -Path $AndroidNotesFile -Key $version)
+    if ([string]::IsNullOrWhiteSpace($androidNotes)) {
+        $androidNotes = 'Обновление YtUnblock для Android.'
+    }
+    $apkFileName = Split-Path -Leaf $Apk
+    $androidUpdateFeed = Join-Path $tempDir 'update.json'
+    $androidUpdate = [ordered]@{
+        versionName = $version
+        versionCode = [int]$resolvedVersionCode
+        apkUrl = $apkFileName
+        sha256 = $apkHash.ToLowerInvariant()
+        size = [int64]$apkSize
+        notes = $androidNotes
+    }
+    $androidUpdateJson = ($androidUpdate | ConvertTo-Json -Depth 4)
+    [System.IO.File]::WriteAllText($androidUpdateFeed, $androidUpdateJson + "`n", (New-Object System.Text.UTF8Encoding($false)))
+    try {
+        $androidRoundTrip = Get-Content -LiteralPath $androidUpdateFeed -Raw -Encoding UTF8 | ConvertFrom-Json
+    }
+    catch {
+        Stop-WithMessage ("Сгенерированный update.json (Android) не читается как JSON: {0}" -f $_.Exception.Message)
+    }
+    if ([string]$androidRoundTrip.versionName -ne $version -or
+        [int]$androidRoundTrip.versionCode -ne [int]$resolvedVersionCode -or
+        [string]$androidRoundTrip.apkUrl -ne $apkFileName -or
+        ([string]$androidRoundTrip.sha256).ToLowerInvariant() -ne $apkHash.ToLowerInvariant() -or
+        [int64]$androidRoundTrip.size -ne [int64]$apkSize) {
+        Stop-WithMessage 'Сгенерированный update.json (Android) не прошёл проверку полей.'
+    }
+    Write-Host ("  update.json (Android): versionName {0}, versionCode {1}, apkUrl {2} (относительный), SHA-256 и размер совпадают с APK" -f $version, $resolvedVersionCode, $apkFileName)
+
+    # ---- 7. SHA256SUMS.txt (temporary, not committed) ------------------------
+    $windowsFeedHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $WindowsFeed).Hash
+    $androidFeedHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $androidUpdateFeed).Hash
     $sumsFile = Join-Path $tempDir 'SHA256SUMS.txt'
     $sumsLines = @(
         ("{0}  {1}" -f $msiHash, (Split-Path -Leaf $Msi)),
-        ("{0}  {1}" -f $apkHash, (Split-Path -Leaf $Apk))
+        ("{0}  {1}" -f $apkHash, (Split-Path -Leaf $Apk)),
+        ("{0}  {1}" -f $windowsFeedHash, 'update-windows.json'),
+        ("{0}  {1}" -f $androidFeedHash, 'update.json')
     )
     [System.IO.File]::WriteAllText($sumsFile, (($sumsLines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))
     Write-Host '  SHA256SUMS.txt:'
@@ -471,7 +587,8 @@ try {
     }
 
     Write-Host "Загружаю ассеты в черновик (MSI около $([math]::Round($msiSize / 1MB)) МБ, это может занять время) ..."
-    $null = Invoke-Gh -Arguments @('release', 'upload', $Tag, '--repo', $repo, '--clobber', $Msi, $Apk, $sumsFile)
+    Write-Host '  Ассеты: YtUnblock-Setup.msi, APK, update-windows.json, update.json, SHA256SUMS.txt'
+    $null = Invoke-Gh -Arguments @('release', 'upload', $Tag, '--repo', $repo, '--clobber', $Msi, $Apk, $WindowsFeed, $androidUpdateFeed, $sumsFile)
     if ($script:LastGhExit -ne 0) {
         Stop-WithMessage "gh release upload завершился с ошибкой (код $($script:LastGhExit)). Релиз остался черновиком; ассеты можно догрузить вручную."
     }

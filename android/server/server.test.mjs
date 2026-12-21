@@ -18,6 +18,7 @@ import {
   resolveVersionCode,
   parsePort,
   detectLanHost,
+  isValidMsiName,
 } from './server.mjs';
 
 const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -59,6 +60,9 @@ async function writeStableApk(filePath, data, mtime = stableDate(15000)) {
 async function startFixtureServer(distDir, overrides = {}) {
   const handler = createApp({
     distDir,
+    // Never fall back to the real installer\dist from tests: each fixture gets
+    // an isolated (by default non-existent) Windows directory.
+    windowsDistDir: overrides.windowsDistDir ?? path.join(distDir, '__no_windows__'),
     publicDir: PUBLIC_DIR,
     versionCodesPath: overrides.versionCodesPath ?? VERSION_CODES_PATH,
     notesPath: overrides.notesPath ?? NOTES_PATH,
@@ -295,7 +299,10 @@ test('HTTP API: selects newest web APK, serves page/update/range and picks up a 
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-type'), /^application\/json; charset=utf-8$/i);
     assert.equal(response.headers.get('cache-control'), 'no-store');
-    assert.deepEqual(await response.json(), { ok: true });
+    assert.deepEqual(await response.json(), {
+      ok: true,
+      windows: { available: false, versionName: null, msiUrl: null },
+    });
   }
 
   // /update.json points to the highest web version
@@ -425,6 +432,9 @@ test('HTTP API: selects newest web APK, serves page/update/range and picks up a 
     assert.ok(!html.includes('{{'), 'no template tokens may remain');
     assert.ok(!html.includes('<script src='), 'no external scripts');
     assert.ok(!html.includes('https://'), 'no external CDN/URLs');
+    assert.ok(html.includes('Windows-сборка не найдена'), 'Windows block shows the empty state without an MSI');
+    assert.ok(!html.includes('href="/download-windows"'), 'no Windows download link without an MSI');
+    assert.ok(!html.includes('/update-windows.json'), 'no Windows feed link without an MSI');
   }
 
   // Concurrent requests share the in-flight hash promise and stay consistent
@@ -659,4 +669,368 @@ test('legacy APK is used when no web build exists, and missing dist is handled g
   assert.ok((await page.text()).includes('APK ещё не собран'));
   assert.equal((await fetch(`${emptyFixture.base}/update.json`)).status, 404);
   assert.equal((await fetch(`${emptyFixture.base}/health`)).status, 200);
+});
+
+test('isValidMsiName accepts only bare relative MSI file names', () => {
+  assert.equal(isValidMsiName('YtUnblock-Setup.msi'), true);
+  assert.equal(isValidMsiName('YtUnblock-Setup-2.0.msi'), true);
+  for (const name of [
+    '',
+    null,
+    '/YtUnblock-Setup.msi',
+    '../YtUnblock-Setup.msi',
+    '..\\YtUnblock-Setup.msi',
+    'sub/YtUnblock-Setup.msi',
+    'sub\\YtUnblock-Setup.msi',
+    'http://192.168.1.5/YtUnblock-Setup.msi',
+    'YtUnblock-Setup.msi?x=1',
+    'YtUnblock-Setup.msi#frag',
+    'YtUnblock-Setup.msi%00.txt',
+    'YtUnblock-Setup.exe',
+    'update-windows.json',
+    '.hidden.msi',
+  ]) {
+    assert.equal(isValidMsiName(name), false, `must reject ${String(name)}`);
+  }
+});
+
+test('Windows API: update feed, MSI HEAD/Range download, redirect, page block and stale metadata', async (t) => {
+  const distDir = await makeTempDir(t);
+  const winDir = await makeTempDir(t);
+  const outsideDir = await makeTempDir(t);
+  const apk120 = makeBuffer(4000, 2);
+  await writeStableApk(path.join(distDir, 'YtUnblock-android-1.2.0-web.apk'), apk120, stableDate(20000));
+
+  const msiName = 'YtUnblock-Setup.msi';
+  const msi = makeBuffer(9000, 41);
+  const msiPath = path.join(winDir, msiName);
+  await fsp.writeFile(msiPath, msi);
+  await fsp.writeFile(path.join(winDir, 'update-windows.json'), JSON.stringify({
+    versionName: '1.2.2',
+    msiUrl: msiName,
+    sha256: sha256(msi),
+    size: msi.length,
+    notes: 'Проверка обновлений в Windows, исправления стабильности и безопасности',
+  }));
+  // Files that must never be served from installer\dist.
+  await fsp.writeFile(path.join(winDir, 'other.msi'), makeBuffer(512, 7));
+  await fsp.writeFile(path.join(winDir, 'server.mjs'), 'TOP-SECRET-INSIDE-WINDOWS-DIST');
+  await fsp.writeFile(path.join(outsideDir, msiName), makeBuffer(100, 3));
+  await fsp.writeFile(path.join(outsideDir, 'server.mjs'), 'TOP-SECRET-OUTSIDE');
+
+  const fixture = await startFixtureServer(distDir, { windowsDistDir: winDir });
+  t.after(() => fixture.close());
+  const { base } = fixture;
+
+  // /update-windows.json: 200, exact format, relative msiUrl, lowercase sha256.
+  {
+    const response = await fetch(`${base}/update-windows.json`);
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-type'), /^application\/json; charset=utf-8$/i);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    const json = await response.json();
+    assert.deepEqual(Object.keys(json).sort(), ['msiUrl', 'notes', 'sha256', 'size', 'versionName']);
+    assert.equal(json.versionName, '1.2.2');
+    assert.equal(json.msiUrl, msiName);
+    assert.ok(!json.msiUrl.startsWith('/'), 'msiUrl must be relative (no leading slash)');
+    assert.ok(!/^[a-z][a-z0-9+.-]*:/i.test(json.msiUrl), 'msiUrl must not contain a scheme/host');
+    assert.ok(!json.msiUrl.includes('/') && !json.msiUrl.includes('\\'));
+    assert.equal(json.sha256, sha256(msi));
+    assert.equal(json.sha256, json.sha256.toLowerCase());
+    assert.equal(json.size, msi.length);
+    assert.equal(json.notes, 'Проверка обновлений в Windows, исправления стабильности и безопасности');
+  }
+
+  // /health reports the Windows package.
+  {
+    const health = await (await fetch(`${base}/health`)).json();
+    assert.deepEqual(health, {
+      ok: true,
+      windows: { available: true, versionName: '1.2.2', msiUrl: msiName },
+    });
+  }
+
+  // /download-windows redirects to the MSI.
+  {
+    const response = await fetch(`${base}/download-windows`, { redirect: 'manual' });
+    assert.equal(response.status, 302);
+    assert.equal(response.headers.get('location'), '/YtUnblock-Setup.msi');
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+  }
+
+  const msiUrl = `${base}/${msiName}`;
+  const msiContentType = 'application/x-msi';
+  const msiDisposition = 'attachment; filename="YtUnblock-Setup.msi"';
+
+  // Full GET.
+  {
+    const response = await fetch(msiUrl);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('content-type'), msiContentType);
+    assert.equal(response.headers.get('content-disposition'), msiDisposition);
+    assert.equal(response.headers.get('accept-ranges'), 'bytes');
+    assert.equal(response.headers.get('content-length'), String(msi.length));
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), msi);
+  }
+
+  // HEAD.
+  {
+    const response = await fetch(msiUrl, { method: 'HEAD' });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('content-type'), msiContentType);
+    assert.equal(response.headers.get('content-disposition'), msiDisposition);
+    assert.equal(response.headers.get('accept-ranges'), 'bytes');
+    assert.equal(response.headers.get('content-length'), String(msi.length));
+    assert.equal((await response.arrayBuffer()).byteLength, 0);
+  }
+
+  // Range 206, suffix range, HEAD+Range, 416 and malformed Range fallback.
+  {
+    const range = await fetch(msiUrl, { headers: { Range: 'bytes=0-1023' } });
+    assert.equal(range.status, 206);
+    assert.equal(range.headers.get('content-range'), `bytes 0-1023/${msi.length}`);
+    assert.equal(range.headers.get('content-length'), '1024');
+    assert.equal(range.headers.get('content-type'), msiContentType);
+    assert.equal(range.headers.get('content-disposition'), msiDisposition);
+    assert.deepEqual(Buffer.from(await range.arrayBuffer()), msi.subarray(0, 1024));
+
+    const suffix = await fetch(msiUrl, { headers: { Range: 'bytes=-100' } });
+    assert.equal(suffix.status, 206);
+    assert.equal(suffix.headers.get('content-range'), `bytes ${msi.length - 100}-${msi.length - 1}/${msi.length}`);
+    assert.deepEqual(Buffer.from(await suffix.arrayBuffer()), msi.subarray(msi.length - 100));
+
+    const headRange = await fetch(msiUrl, { method: 'HEAD', headers: { Range: 'bytes=10-19' } });
+    assert.equal(headRange.status, 206);
+    assert.equal(headRange.headers.get('content-length'), '10');
+    assert.equal((await headRange.arrayBuffer()).byteLength, 0);
+
+    const unsatisfiable = await fetch(msiUrl, { headers: { Range: 'bytes=999999-' } });
+    assert.equal(unsatisfiable.status, 416);
+    assert.equal(unsatisfiable.headers.get('content-range'), `bytes */${msi.length}`);
+
+    const malformed = await fetch(msiUrl, { headers: { Range: 'bytes=0-1, 5-6' } });
+    assert.equal(malformed.status, 200);
+    assert.deepEqual(Buffer.from(await malformed.arrayBuffer()), msi);
+  }
+
+  // Page contains the Windows block with actual version, size, SHA-256 and instructions.
+  {
+    const response = await fetch(`${base}/`);
+    assert.equal(response.status, 200);
+    const html = await response.text();
+    assert.ok(html.includes('YtUnblock для Windows'));
+    assert.ok(html.includes('Версия 1.2.2 · Windows 10/11 x64'));
+    assert.ok(html.includes('href="/download-windows"'));
+    assert.ok(html.includes('Скачать для Windows (MSI)'));
+    assert.ok(html.includes('href="/update-windows.json"'));
+    assert.ok(html.includes('id="win-sha256"'));
+    assert.ok(html.includes(sha256(msi)));
+    assert.ok(html.includes('Windows 10/11 x64'));
+    assert.ok(html.includes('SmartScreen'));
+    assert.ok(html.includes('«Подробнее» → «Выполнить в любом случае»'));
+    assert.ok(html.includes('Проверка обновлений в Windows, исправления стабильности и безопасности'));
+    assert.ok(html.includes(`href="/${msiName}"`));
+    assert.ok(!html.includes('Windows-сборка не найдена'));
+    assert.ok(!html.includes('{{'), 'no template tokens may remain');
+    assert.ok(!html.includes('https://'), 'no external CDN/URLs');
+  }
+
+  // Concurrent requests share the in-flight MSI hash promise.
+  {
+    const results = await Promise.all(Array.from({ length: 5 }, () => fetch(`${base}/update-windows.json`).then((r) => r.json())));
+    for (const json of results) {
+      assert.equal(json.versionName, '1.2.2');
+      assert.equal(json.sha256, sha256(msi));
+      assert.equal(json.size, msi.length);
+    }
+  }
+
+  // Path traversal and non-allow-listed files are never served from installer\dist.
+  {
+    for (const badPath of [
+      '/server.mjs',
+      '/other.msi',
+      '/..%2f..%2fserver.mjs',
+      '/..%5cserver.mjs',
+      '/%2e%2e%2fserver.mjs',
+      '/YtUnblock-Setup.msi%00.txt',
+      '/YtUnblock-Setup.msi%00',
+      '/YtUnblock-Setup.msi%2f..%2fserver.mjs',
+      '/..%5cWindows%5cwin.ini',
+      '/..%2f..%2fupdate-windows.json',
+      '/update-windows.json%00.txt',
+    ]) {
+      const response = await fetch(`${base}${badPath}`);
+      assert.equal(response.status, 404, `expected 404 for ${badPath}`);
+      const text = await response.text();
+      assert.ok(!text.includes('TOP-SECRET'), `leaked file content for ${badPath}`);
+      assert.ok(!text.includes('import http from'), `leaked server source for ${badPath}`);
+    }
+  }
+
+  // Rebuilding the MSI leaves update-windows.json stale: the server recomputes
+  // size/SHA-256 from the real file and invalidates the hash cache.
+  {
+    const replacement = makeBuffer(9100, 43);
+    await fsp.writeFile(msiPath, replacement);
+    const response = await fetch(`${base}/update-windows.json`);
+    assert.equal(response.status, 200);
+    const json = await response.json();
+    assert.equal(json.versionName, '1.2.2');
+    assert.equal(json.msiUrl, msiName);
+    assert.equal(json.sha256, sha256(replacement));
+    assert.notEqual(json.sha256, sha256(msi));
+    assert.equal(json.size, replacement.length);
+    const page = await (await fetch(`${base}/`)).text();
+    assert.ok(page.includes(sha256(replacement)));
+  }
+
+  // Removing the MSI turns the feed back into 503 and hides the download.
+  {
+    await fsp.rm(msiPath, { force: true });
+    const update = await fetch(`${base}/update-windows.json`);
+    assert.equal(update.status, 503);
+    assert.equal(update.headers.get('cache-control'), 'no-store');
+    const json = await update.json();
+    assert.equal(json.error, 'windows_update_unavailable');
+    assert.equal(json.msiUrl, undefined);
+    assert.equal(json.sha256, undefined);
+
+    const redirect = await fetch(`${base}/download-windows`, { redirect: 'manual' });
+    assert.equal(redirect.status, 404);
+    assert.equal((await fetch(msiUrl)).status, 404);
+
+    const page = await (await fetch(`${base}/`)).text();
+    assert.ok(page.includes('Windows-сборка не найдена'));
+    assert.ok(!page.includes('href="/download-windows"'));
+
+    const health = await (await fetch(`${base}/health`)).json();
+    assert.deepEqual(health, {
+      ok: true,
+      windows: { available: false, versionName: null, msiUrl: null },
+    });
+  }
+});
+
+test('Windows API: missing feed returns 503 but keeps the default MSI downloadable', async (t) => {
+  const distDir = await makeTempDir(t);
+  const winDir = await makeTempDir(t);
+  const msi = makeBuffer(4096, 21);
+  await fsp.writeFile(path.join(winDir, 'YtUnblock-Setup.msi'), msi);
+
+  const fixture = await startFixtureServer(distDir, { windowsDistDir: winDir });
+  t.after(() => fixture.close());
+  const { base } = fixture;
+
+  const update = await fetch(`${base}/update-windows.json`);
+  assert.equal(update.status, 503);
+  const json = await update.json();
+  assert.equal(json.error, 'windows_update_unavailable');
+
+  const redirect = await fetch(`${base}/download-windows`, { redirect: 'manual' });
+  assert.equal(redirect.status, 302);
+  assert.equal(redirect.headers.get('location'), '/YtUnblock-Setup.msi');
+
+  const direct = await fetch(`${base}/YtUnblock-Setup.msi`);
+  assert.equal(direct.status, 200);
+  assert.deepEqual(Buffer.from(await direct.arrayBuffer()), msi);
+
+  const page = await (await fetch(`${base}/`)).text();
+  assert.ok(page.includes('Windows-сборка не найдена'));
+  assert.ok(!page.includes('href="/download-windows"'));
+  assert.ok(!page.includes('{{'));
+
+  const health = await (await fetch(`${base}/health`)).json();
+  assert.equal(health.windows.available, false);
+  assert.equal(health.windows.versionName, null);
+  assert.equal(health.windows.msiUrl, 'YtUnblock-Setup.msi');
+});
+
+test('Windows API: invalid or malicious update-windows.json is rejected safely', async (t) => {
+  const distDir = await makeTempDir(t);
+  const winDir = await makeTempDir(t);
+  const outsideDir = await makeTempDir(t);
+  const secret = makeBuffer(256, 99);
+  await fsp.writeFile(path.join(outsideDir, 'secret.msi'), secret);
+  await fsp.writeFile(path.join(outsideDir, 'YtUnblock-Setup.msi'), secret);
+  await fsp.writeFile(path.join(winDir, 'YtUnblock-Setup.msi'), makeBuffer(300, 5));
+  await fsp.writeFile(path.join(winDir, 'secret.msi'), secret);
+  const feedPath = path.join(winDir, 'update-windows.json');
+
+  const fixture = await startFixtureServer(distDir, { windowsDistDir: winDir });
+  t.after(() => fixture.close());
+  const { base } = fixture;
+
+  const validMeta = {
+    versionName: '1.2.2',
+    msiUrl: 'YtUnblock-Setup.msi',
+    sha256: sha256(makeBuffer(300, 5)),
+    size: 300,
+    notes: 'ok',
+  };
+
+  // Broken JSON -> 503, no crash; default MSI stays downloadable directly.
+  await fsp.writeFile(feedPath, '{ this is not json');
+  let update = await fetch(`${base}/update-windows.json`);
+  assert.equal(update.status, 503);
+  assert.equal((await update.json()).error, 'windows_update_unavailable');
+  assert.equal((await fetch(`${base}/YtUnblock-Setup.msi`)).status, 200);
+
+  // feed msiUrl values that try to escape the directory, use a URL or a
+  // subdirectory must be rejected (503) and never served via /download-windows.
+  for (const badUrl of [
+    '../secret.msi',
+    '..\\secret.msi',
+    'sub/YtUnblock-Setup.msi',
+    '/YtUnblock-Setup.msi',
+    'http://192.168.1.50/YtUnblock-Setup.msi',
+    'https://example.com/YtUnblock-Setup.msi',
+    'file:///C:/Windows/win.ini',
+    'secret.exe',
+    '',
+  ]) {
+    await fsp.writeFile(feedPath, JSON.stringify({ ...validMeta, msiUrl: badUrl }));
+    update = await fetch(`${base}/update-windows.json`);
+    assert.equal(update.status, 503, `expected 503 for msiUrl ${JSON.stringify(badUrl)}`);
+    assert.equal((await update.json()).error, 'windows_update_unavailable');
+    const page = await (await fetch(`${base}/`)).text();
+    assert.ok(page.includes('Windows-сборка не найдена'));
+    assert.ok(!page.includes(sha256(secret)), `secret hash leaked for ${badUrl}`);
+  }
+  for (const badPath of ['/secret.msi', '/..%2fsecret.msi', '/..%5csecret.msi']) {
+    const response = await fetch(`${base}${badPath}`);
+    assert.equal(response.status, 404);
+    assert.ok(!(await response.text()).includes('TOP-SECRET'));
+  }
+
+  // Valid feed naming a missing MSI must not fall back to a different MSI.
+  await fsp.writeFile(feedPath, JSON.stringify({ ...validMeta, msiUrl: 'Missing-Setup.msi' }));
+  update = await fetch(`${base}/update-windows.json`);
+  assert.equal(update.status, 503);
+  assert.equal((await fetch(`${base}/download-windows`, { redirect: 'manual' })).status, 404);
+  assert.equal((await fetch(`${base}/YtUnblock-Setup.msi`)).status, 404);
+
+  // Missing versionName / non-object JSON -> 503.
+  for (const payload of ['[]', '"text"', 'null', JSON.stringify({ ...validMeta, versionName: '' })]) {
+    await fsp.writeFile(feedPath, payload);
+    update = await fetch(`${base}/update-windows.json`);
+    assert.equal(update.status, 503);
+    assert.equal((await update.json()).error, 'windows_update_unavailable');
+  }
+
+  // UTF-8 BOM is tolerated; uppercase sha256 in metadata is normalized/lowercased
+  // and a stale size/sha256 is replaced by the real MSI values.
+  await fsp.writeFile(
+    feedPath,
+    '\uFEFF' + JSON.stringify({ ...validMeta, sha256: '0'.repeat(64), size: 1, notes: 'Заметки' }),
+  );
+  update = await fetch(`${base}/update-windows.json`);
+  assert.equal(update.status, 200);
+  const json = await update.json();
+  assert.equal(json.versionName, '1.2.2');
+  assert.equal(json.msiUrl, 'YtUnblock-Setup.msi');
+  assert.equal(json.sha256, validMeta.sha256);
+  assert.equal(json.sha256, json.sha256.toLowerCase());
+  assert.equal(json.size, 300);
+  assert.equal(json.notes, 'Заметки');
 });

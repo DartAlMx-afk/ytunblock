@@ -21,10 +21,36 @@ param(
     [string]$BundleSource = '',
     [switch]$ReuseStagedBundle,
     [switch]$SkipPublish,
-    [string]$OutputDir = ''
+    [string]$OutputDir = '',
+    # URL of update-windows.json embedded into the app (AssemblyMetadata
+    # UpdateFeedUrl). Empty = no feed URL baked in (public build). Falls back to
+    # $env:YTUNBLOCK_UPDATE_URL when the parameter is omitted.
+    [string]$UpdateFeedUrl = '',
+    # Release notes written to installer\dist\update-windows.json.
+    [string]$Notes = ''
 )
 
 $ErrorActionPreference = 'Stop'
+
+if ([string]::IsNullOrWhiteSpace($UpdateFeedUrl) -and -not [string]::IsNullOrWhiteSpace($env:YTUNBLOCK_UPDATE_URL)) {
+    $UpdateFeedUrl = $env:YTUNBLOCK_UPDATE_URL
+}
+$UpdateFeedUrl = ([string]$UpdateFeedUrl).Trim()
+if (-not [string]::IsNullOrWhiteSpace($UpdateFeedUrl)) {
+    if ($UpdateFeedUrl -notmatch '^https?://[^\s"''<>]+$') {
+        throw "UpdateFeedUrl '$UpdateFeedUrl' must be an http(s) URL without spaces or quotes, e.g. http://127.0.0.1:8080/update-windows.json."
+    }
+}
+
+if ([string]::IsNullOrWhiteSpace($Notes)) {
+    if ($Version -eq '1.2.2') {
+        $Notes = 'Проверка обновлений в Windows, исправления стабильности и безопасности'
+    }
+    else {
+        $Notes = "YtUnblock $Version для Windows."
+    }
+}
+$Notes = ([string]$Notes).Trim()
 
 $Here = Split-Path -Parent $PSCommandPath
 $Repo = Split-Path -Parent $Here
@@ -262,9 +288,13 @@ if (-not $SkipPublish) {
             Remove-Item -LiteralPath $AppPayload -Recurse -Force
         }
 
+        if (-not [string]::IsNullOrWhiteSpace($UpdateFeedUrl)) {
+            Write-Host "UpdateFeedUrl: $UpdateFeedUrl"
+        }
+
         & $DotNetExe publish (Join-Path $Repo 'src\YtUnblock.App\YtUnblock.App.csproj') `
             -c $Configuration -r win-x64 --self-contained true -p:PublishSingleFile=false `
-            "-p:Version=$Version" -p:DebugType=None -p:DebugSymbols=false `
+            "-p:Version=$Version" "-p:UpdateFeedUrl=$UpdateFeedUrl" -p:DebugType=None -p:DebugSymbols=false `
             -o $AppPayload --nologo
         if ($LASTEXITCODE -ne 0) { throw 'dotnet publish (app) failed.' }
 
@@ -1017,6 +1047,36 @@ if (-not (Test-Path -LiteralPath $MsiPath)) {
     throw "The MSI was not produced: $MsiPath"
 }
 
+Invoke-Step 'Generate update-windows.json (Windows update feed)' {
+    $msi = Get-Item -LiteralPath $MsiPath
+    $msiSha256 = (Get-FileHash -LiteralPath $MsiPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $updateFeed = [ordered]@{
+        versionName = $Version
+        msiUrl = 'YtUnblock-Setup.msi'
+        sha256 = $msiSha256
+        size = [int64]$msi.Length
+        notes = $Notes
+    }
+    $updateFeedPath = Join-Path $Dist 'update-windows.json'
+    $updateFeedJson = ($updateFeed | ConvertTo-Json -Depth 4)
+    [System.IO.File]::WriteAllText($updateFeedPath, $updateFeedJson + "`n", (New-Object System.Text.UTF8Encoding($false)))
+
+    # Verify the written file is valid JSON and round-trips the MSI identity.
+    $written = Get-Content -LiteralPath $updateFeedPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($written.versionName -ne $Version -or $written.msiUrl -ne 'YtUnblock-Setup.msi' -or
+        ([string]$written.sha256).ToLowerInvariant() -ne $msiSha256 -or [int64]$written.size -ne [int64]$msi.Length) {
+        throw "Generated update-windows.json does not match MSI $MsiPath."
+    }
+    $bytes = [System.IO.File]::ReadAllBytes($updateFeedPath)
+    if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+        throw 'update-windows.json must be written without a UTF-8 BOM.'
+    }
+    $buildLabel = if ([string]::IsNullOrWhiteSpace($UpdateFeedUrl)) { 'не задан' } else { $UpdateFeedUrl }
+    Write-Host ("Version {0}, SHA-256 {1}, size {2} bytes, UpdateFeedUrl: {3}" -f $Version, $msiSha256, $msi.Length, $buildLabel)
+}
+
 $msi = Get-Item -LiteralPath $MsiPath
+$updateFeedPath = Join-Path $Dist 'update-windows.json'
 Write-Host ''
 Write-Host ('Installer: {0} ({1:N1} MB)' -f $msi.FullName, ($msi.Length / 1MB)) -ForegroundColor Green
+Write-Host ('Update feed: {0}' -f $updateFeedPath) -ForegroundColor Green
