@@ -1,0 +1,31 @@
+# 2026-11-21T12:35:58.8250686+03:00 jNQXAC9IVRw_360 360p proxy=59674
+# <папка-проекта>\tools\yt-dlp.exe --proxy http://127.0.0.1:59674 --ffmpeg-location C:\Users\<user>\AppData\Local\Microsoft\WinGet\Packages\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-8.1-full_build\bin\ffmpeg.exe -f bv*[height<=360]+ba/b[height<=360] --merge-output-format mp4 --continue --newline --no-playlist --retries 3 --fragment-retries 3 -o C:\Users\<user>\AppData\Local\YtUnblock\downloads\jNQXAC9IVRw\360.mp4 https://www.youtube.com/watch?v=jNQXAC9IVRw
+[youtube] Extracting URL: https://www.youtube.com/watch?v=jNQXAC9IVRw
+[youtube] jNQXAC9IVRw: Downloading webpage
+WARNING: [youtube] No supported JavaScript runtime could be found. Only deno is enabled by default; to use another runtime add  --js-runtimes RUNTIME[:PATH]  to your command/config. YouTube extraction without a JS runtime has been deprecated, and some formats may be missing. See  https://github.com/yt-dlp/yt-dlp/wiki/EJS  for details on installing one
+[youtube] jNQXAC9IVRw: Downloading visionos player API JSON
+[youtube] jNQXAC9IVRw: Downloading m3u8 information
+[info] jNQXAC9IVRw: Downloading 1 format(s): 395+251
+[download] Destination: C:\Users\<user>\AppData\Local\YtUnblock\downloads\jNQXAC9IVRw\360.f395.mp4
+[download]   0.5% of  218.53KiB at  Unknown B/s ETA Unknown
+[download]   1.4% of  218.53KiB at    2.64MiB/s ETA 00:00
+[download]   3.2% of  218.53KiB at    4.77MiB/s ETA 00:00
+[download]   6.9% of  218.53KiB at    8.93MiB/s ETA 00:00
+[download]  14.2% of  218.53KiB at   16.04MiB/s ETA 00:00
+[download]  28.8% of  218.53KiB at   22.78MiB/s ETA 00:00
+[download]  58.1% of  218.53KiB at   32.67MiB/s ETA 00:00
+[download] 100.0% of  218.53KiB at   41.08MiB/s ETA 00:00
+[download] 100% of  218.53KiB in 00:00:00 at 2.95MiB/s
+[download] Destination: C:\Users\<user>\AppData\Local\YtUnblock\downloads\jNQXAC9IVRw\360.f251.webm
+[download]   0.4% of  246.27KiB at  Unknown B/s ETA Unknown
+[download]   1.2% of  246.27KiB at  Unknown B/s ETA Unknown
+[download]   2.8% of  246.27KiB at    6.06MiB/s ETA 00:00
+[download]   6.1% of  246.27KiB at    8.92MiB/s ETA 00:00
+[download]  12.6% of  246.27KiB at   16.13MiB/s ETA 00:00
+[download]  25.6% of  246.27KiB at   28.68MiB/s ETA 00:00
+[download]  51.6% of  246.27KiB at   50.83MiB/s ETA 00:00
+[download] 100.0% of  246.27KiB at   43.33MiB/s ETA 00:00
+[download] 100% of  246.27KiB in 00:00:00 at 7.98MiB/s
+[Merger] Merging formats into "C:\Users\<user>\AppData\Local\YtUnblock\downloads\jNQXAC9IVRw\360.mp4"
+Deleting original file C:\Users\<user>\AppData\Local\YtUnblock\downloads\jNQXAC9IVRw\360.f251.webm (pass -k to keep)
+Deleting original file C:\Users\<user>\AppData\Local\YtUnblock\downloads\jNQXAC9IVRw\360.f395.mp4 (pass -k to keep)

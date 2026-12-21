@@ -1,0 +1,86 @@
+[
+  {
+    "id": "fake-ts-multisplit-568",
+    "name": "fake+multisplit 568 (TS)",
+    "args": "--wf-tcp=443 --filter-tcp=443 --hostlist={hostlist} --ip-id=zero --dpi-desync=fake,multisplit --dpi-desync-repeats=6 --dpi-desync-fooling=ts --dpi-desync-fake-tls={bin}\\tls_clienthello_www_google_com.bin --dpi-desync-split-seqovl=568 --dpi-desync-split-pos=1 --dpi-desync-split-seqovl-pattern={bin}\\tls_clienthello_4pda_to.bin",
+    "verdict": "OK",
+    "priority": 1
+  },
+  {
+    "id": "fake-ts-multisplit-652",
+    "name": "fake+multisplit 652 (TS)",
+    "args": "--wf-tcp=443 --filter-tcp=443 --hostlist={hostlist} --ip-id=zero --dpi-desync=fake,multisplit --dpi-desync-repeats=6 --dpi-desync-fooling=ts --dpi-desync-fake-tls={bin}\\tls_clienthello_www_google_com.bin --dpi-desync-split-seqovl=652 --dpi-desync-split-pos=1 --dpi-desync-split-seqovl-pattern={bin}\\tls_clienthello_5ka_ru.bin",
+    "verdict": "OK",
+    "priority": 2
+  },
+  {
+    "id": "fake-ts-multisplit-1",
+    "name": "fake+multisplit 1 (TS)",
+    "args": "--wf-tcp=443 --filter-tcp=443 --hostlist={hostlist} --ip-id=zero --dpi-desync=fake,multisplit --dpi-desync-repeats=6 --dpi-desync-fooling=ts --dpi-desync-fake-tls={bin}\\tls_clienthello_www_google_com.bin --dpi-desync-split-seqovl=1 --dpi-desync-split-pos=1 --dpi-desync-split-seqovl-pattern={bin}\\tls_clienthello_4pda_to.bin",
+    "verdict": "OK",
+    "priority": 3
+  },
+  {
+    "id": "fake-badseq-multisplit-568",
+    "name": "fake+multisplit 568 (badseq)",
+    "args": "--wf-tcp=443 --filter-tcp=443 --hostlist={hostlist} --ip-id=zero --dpi-desync=fake,multisplit --dpi-desync-repeats=6 --dpi-desync-fooling=badseq --dpi-desync-fake-tls={bin}\\tls_clienthello_www_google_com.bin --dpi-desync-split-seqovl=568 --dpi-desync-split-pos=1 --dpi-desync-split-seqovl-pattern={bin}\\tls_clienthello_4pda_to.bin",
+    "verdict": "OK",
+    "priority": 4
+  },
+  {
+    "id": "fake-ts-multisplit-568-midsld",
+    "name": "fake+multisplit midsld",
+    "args": "--wf-tcp=443 --filter-tcp=443 --hostlist={hostlist} --ip-id=zero --dpi-desync=fake,multisplit --dpi-desync-repeats=6 --dpi-desync-fooling=ts --dpi-desync-fake-tls={bin}\\tls_clienthello_www_google_com.bin --dpi-desync-split-seqovl=568 --dpi-desync-split-pos=1,midsld --dpi-desync-split-seqovl-pattern={bin}\\tls_clienthello_4pda_to.bin",
+    "verdict": "OK",
+    "priority": 5
+  },
+  {
+    "id": "fake-ts-split2-568",
+    "name": "fake+split2 568 (TS)",
+    "args": "--wf-tcp=443 --filter-tcp=443 --hostlist={hostlist} --ip-id=zero --dpi-desync=fake,split2 --dpi-desync-repeats=6 --dpi-desync-fooling=ts --dpi-desync-fake-tls={bin}\\tls_clienthello_www_google_com.bin --dpi-desync-split-seqovl=568 --dpi-desync-split-pos=1 --dpi-desync-split-seqovl-pattern={bin}\\tls_clienthello_4pda_to.bin",
+    "verdict": "OK",
+    "priority": 6
+  },
+  {
+    "id": "fake-ts-multisplit-568-rep11",
+    "name": "fake+multisplit 568 x11",
+    "args": "--wf-tcp=443 --filter-tcp=443 --hostlist={hostlist} --ip-id=zero --dpi-desync=fake,multisplit --dpi-desync-repeats=11 --dpi-desync-fooling=ts --dpi-desync-fake-tls={bin}\\tls_clienthello_www_google_com.bin --dpi-desync-split-seqovl=568 --dpi-desync-split-pos=1 --dpi-desync-split-seqovl-pattern={bin}\\tls_clienthello_4pda_to.bin",
+    "verdict": "OK",
+    "priority": 7
+  },
+  {
+    "id": "fake-ts-multidisorder-1",
+    "name": "fake+multidisorder (TS)",
+    "args": "--wf-tcp=443 --filter-tcp=443 --hostlist={hostlist} --ip-id=zero --dpi-desync=fake,multidisorder --dpi-desync-repeats=6 --dpi-desync-fooling=ts --dpi-desync-fake-tls={bin}\\tls_clienthello_www_google_com.bin --dpi-desync-split-pos=1,midsld --dpi-desync-split-seqovl-pattern={bin}\\tls_clienthello_4pda_to.bin",
+    "verdict": "OK",
+    "priority": 8
+  },
+  {
+    "id": "fake-badseq-multisplit-652",
+    "name": "fake+multisplit 652 (badseq)",
+    "args": "--wf-tcp=443 --filter-tcp=443 --hostlist={hostlist} --ip-id=zero --dpi-desync=fake,multisplit --dpi-desync-repeats=6 --dpi-desync-fooling=badseq --dpi-desync-fake-tls={bin}\\tls_clienthello_www_google_com.bin --dpi-desync-split-seqovl=652 --dpi-desync-split-pos=1 --dpi-desync-split-seqovl-pattern={bin}\\tls_clienthello_5ka_ru.bin",
+    "verdict": "OK",
+    "priority": 9
+  },
+  {
+    "id": "fake-ttl3",
+    "name": "fake TTL3 (no traffic)",
+    "args": "--wf-tcp=443 --filter-tcp=443 --hostlist={hostlist} --ip-id=zero --dpi-desync=fake --dpi-desync-repeats=6 --dpi-desync-fooling=ttl --dpi-desync-fake-tls={bin}\\tls_clienthello_www_google_com.bin",
+    "verdict": "NO_TRAFFIC",
+    "priority": 10
+  },
+  {
+    "id": "split2-pos1",
+    "name": "split2 pos1 (no traffic)",
+    "args": "--wf-tcp=443 --filter-tcp=443 --hostlist={hostlist} --ip-id=zero --dpi-desync=split2 --dpi-desync-split-pos=1",
+    "verdict": "NO_TRAFFIC",
+    "priority": 11
+  },
+  {
+    "id": "fake-sferum",
+    "name": "fake Sferum (no traffic)",
+    "args": "--wf-tcp=443 --filter-tcp=443 --hostlist={hostlist} --ip-id=zero --dpi-desync=fake --dpi-desync-repeats=6 --dpi-desync-fooling=ts --dpi-desync-fake-tls={bin}\\tls_clienthello_www_sferum_ru.bin",
+    "verdict": "NO_TRAFFIC",
+    "priority": 12
+  }
+]

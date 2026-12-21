@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Только flavor web.
+  HTTP (cleartext) разрешён для:
+  1) локального прокси-туннеля WebView на 127.0.0.1;
+  2) локального сайта обновлений в домашней сети (например,
+     http://192.168.1.100:8080/update.json) — адрес может быть любым
+     LAN-IP, поэтому разрешаем cleartext в base-config именно web-сборки.
+  Для остальных доменов приложение по-прежнему ходит по https.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

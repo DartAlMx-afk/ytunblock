@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <PlatformTarget>x64</PlatformTarget>
+    <AssemblyName>YtUnblock.Service</AssemblyName>
+    <RootNamespace>YtUnblock.Service</RootNamespace>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <EnforceCodeStyleInBuild>false</EnforceCodeStyleInBuild>
+    <ApplicationIcon />
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Using Include="System.IO" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The only package: the Microsoft BCL type that provides ServiceBase.
+         It is part of the .NET platform, not a third-party dependency. -->
+    <PackageReference Include="System.ServiceProcess.ServiceController" Version="10.0.6" />
+  </ItemGroup>
+
+</Project>

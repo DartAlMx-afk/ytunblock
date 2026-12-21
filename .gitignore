@@ -1,0 +1,72 @@
+# YtUnblock — public repository ignores
+# Only sources, docs and small assets are tracked. Ready-made builds and
+# binaries are published through GitHub Releases (see README.md).
+
+# ---- Build outputs & caches (.NET / Gradle / IDE / OS) ----------------------
+bin/
+obj/
+build/
+captures/
+.gradle/
+.kotlin/
+.vs/
+.idea/
+.vscode/
+*.iml
+*.user
+*.suo
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---- Node / Python -----------------------------------------------------------
+node_modules/
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# ---- Secrets: never commit (kept on disk, ignored by git) -------------------
+local.properties
+**/local.properties
+android-keystore.txt
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.pem
+*.key
+
+# ---- Windows installer artifacts (built locally, attached to Releases) ------
+installer/dist/
+installer/payload/
+installer/prereq/
+installer/generated/
+artifacts/
+
+# ---- Android artifacts (built locally, attached to Releases) ----------------
+android/dist/
+android/screenshots/
+android/YtUnblock/uiZ.xml
+
+# ---- Local tools & binaries (download separately for building) --------------
+tools/android/
+tools/gradle/
+tools/ffmpeg.exe
+tools/yt-dlp.exe
+*.exe
+*.dll
+*.msi
+*.apk
+*.zip
+*.7z
+*.rar
+
+# ---- Large / archival directories not part of the public source tree --------
+screenshots/
+.impeccable/
+android/YtUnblockCompanion/
+android/YtUnblockVpn/
+android/third_party/

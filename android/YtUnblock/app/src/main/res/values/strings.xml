@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">YtUnblock</string>
+    <string name="notification_channel_downloads">Скачивание видео</string>
+    <string name="notification_channel_vpn">Обход YouTube</string>
+    <string name="notification_channel_playback">Воспроизведение</string>
+</resources>

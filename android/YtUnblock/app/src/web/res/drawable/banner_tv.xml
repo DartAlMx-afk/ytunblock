@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Баннер Android TV 320x180 dp: тёмный фон, красный круг и знак Play.
+  Текста нет — VectorDrawable его не поддерживает.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+
+    <!-- Фон -->
+    <path
+        android:fillColor="#0B0D10"
+        android:pathData="M0,0h320v180h-320z" />
+
+    <!-- Тонкая красная линия у нижнего края -->
+    <path
+        android:fillColor="#FF3D3D"
+        android:pathData="M0,172h320v8h-320z" />
+
+    <!-- Красный круг -->
+    <path
+        android:fillColor="#FF3D3D"
+        android:pathData="M160,40 A50,50 0 1 1 160,140 A50,50 0 1 1 160,40 Z" />
+
+    <!-- Белый треугольник Play -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M142,62 L190,90 L142,118 Z" />
+</vector>

@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Манифест только для flavor web.
+  Одно приложение: тот же applicationId, подпись и label, что у нативной сборки,
+  а launcher и deep links переезжают на WebShellActivity. MainActivity остаётся
+  в манифесте только как точка входа для явных интентов и сразу переадресует
+  в WebShellActivity.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Один APK и для телефона, и для Android TV: TV-железо не обязательно. -->
+    <uses-feature
+        android:name="android.software.leanback"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.touchscreen"
+        android:required="false" />
+
+    <application
+        android:label="YtUnblock"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:usesCleartextTraffic="true"
+        tools:replace="android:label,android:usesCleartextTraffic">
+
+        <!-- Launcher и VIEW снимаем с MainActivity, саму activity оставляем. -->
+        <activity
+            android:name=".MainActivity"
+            tools:node="merge">
+            <intent-filter tools:node="removeAll" />
+        </activity>
+
+        <activity
+            android:name=".ui.web.WebShellActivity"
+            android:banner="@drawable/banner_tv"
+            android:configChanges="orientation|screenSize|keyboardHidden|keyboard|navigation|screenLayout|smallestScreenSize|density|uiMode"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:theme="@style/Theme.YtUnblock">
+
+            <!-- Телефон/планшет: обычная иконка в лончере. -->
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+            <!-- Android TV: баннер и запуск с главного экрана пульта. -->
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+            </intent-filter>
+
+            <!-- Прямые ссылки youtube.com / youtu.be -->
+            <intent-filter android:autoVerify="false">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="youtube.com" android:pathPrefix="/" />
+                <data android:scheme="https" android:host="www.youtube.com" android:pathPrefix="/" />
+                <data android:scheme="https" android:host="m.youtube.com" android:pathPrefix="/" />
+                <data android:scheme="https" android:host="youtu.be" android:pathPrefix="/" />
+                <data android:scheme="http" android:host="youtube.com" android:pathPrefix="/" />
+                <data android:scheme="http" android:host="www.youtube.com" android:pathPrefix="/" />
+                <data android:scheme="http" android:host="m.youtube.com" android:pathPrefix="/" />
+                <data android:scheme="http" android:host="youtu.be" android:pathPrefix="/" />
+            </intent-filter>
+        </activity>
+
+        <!-- Локальный прокси-туннель для WebView. -->
+        <service
+            android:name=".web.WebTunnelService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="site_tunnel" />
+        </service>
+
+    </application>
+
+</manifest>
