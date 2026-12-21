@@ -242,6 +242,15 @@ MSI, проверяет SHA-256 и запускает `msiexec` с повыше�
 `/update-windows.json`). Для локального теста на этом ПК в сборку вшит
 `http://127.0.0.1:8080/update-windows.json`.
 
+**Вход в аккаунт YouTube на Windows.** В настройках раздела «Аккаунт» выберите
+браузер (Авто, Chrome, Edge, Firefox, Brave, Opera, Яндекс, Vivaldi, Chromium)
+и нажмите **«Войти из браузера»** — приложение локально прочитает cookies
+YouTube/Google из профиля браузера и подставит их в WebView2. При запуске, если
+вход ещё не выполнен, приложение один раз предлагает войти из браузера
+(отключается переключателем «Предлагать вход»). В Chrome/Edge 127+ cookies
+защищены App-Bound Encryption и могут не расшифроваться — тогда используйте
+Firefox или другой браузер. Данные браузера никуда не отправляются.
+
 Версия 1.2.2 обновляет установленные 1.0.0–1.2.0 (таблица `Upgrade`:
 `VersionMax=1.2.2` для старых версий) и блокирует даунгрейд
 (`DowngradeErrorMessage`). Основное изменение 1.2.2 — глобальный багфикс Windows и Android (стабильность, энергопотребление, безопасность, прокси/служба, загрузки); в 1.2.1 было исправление автоподбора:
@@ -420,7 +429,7 @@ android/                         Android-версия 1.2.2 (web-оболочк�
 
 | Ассет релиза | Размер | Откуда берётся |
 |---|---:|---|
-| `YtUnblock-Setup.msi` | 456,0 МБ (478 191 349 байт) | `installer\build.ps1` → `installer\dist\YtUnblock-Setup.msi` |
+| `YtUnblock-Setup.msi` | 456,1 МБ (478 203 637 байт) | `installer\build.ps1` → `installer\dist\YtUnblock-Setup.msi` |
 | `YtUnblock-android-1.2.2-web.apk` | 68,75 МБ (72 091 889 байт) | `android\YtUnblock\gradlew.bat :app:assembleWebRelease` → `android\dist\` |
 | `SHA256SUMS.txt` | — | генерируется `scripts\publish-github.ps1` |
 

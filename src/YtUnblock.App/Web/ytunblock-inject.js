@@ -59,6 +59,17 @@
     'ytd-watch-metadata #actions-inner',
     'ytd-watch-metadata #actions'
   ];
+  const BROWSER_OPTIONS = [
+    ['auto', 'Авто (найти, где есть вход)'],
+    ['chrome', 'Chrome'],
+    ['edge', 'Edge'],
+    ['firefox', 'Firefox'],
+    ['brave', 'Brave'],
+    ['opera', 'Opera'],
+    ['yandex', 'Яндекс'],
+    ['vivaldi', 'Vivaldi'],
+    ['chromium', 'Chromium']
+  ];
   const GUIDE_SELECTORS = [
     'ytd-guide-renderer #items',
     'ytd-guide-renderer',
@@ -96,6 +107,9 @@
     cardTimer: 0,
     cardInstalled: false,
     cardMenuOwner: null,
+    callback: null,
+    signInPromptOpen: false,
+    signInPromptDismissed: false,
     observer: null,
     cardObserver: null
   };
@@ -108,6 +122,19 @@
   let chip = null;
   let chipText = null;
   let strategySelect = null;
+  let browserSelect = null;
+  let browserImportButton = null;
+  let signInPrompt = null;
+  let signInPromptBackdrop = null;
+  let signInPromptSelect = null;
+  let signInPromptImportButton = null;
+  let signInPromptLaterButton = null;
+  let signInPromptNeverButton = null;
+  let signInPromptCloseButton = null;
+  let signInPromptStatus = null;
+  let signInPromptBusy = false;
+  let signInPromptLastFocus = null;
+  let browserImportResetTimer = 0;
   let speedValue = null;
   let speedButton = null;
   let autoQualitySelect = null;
@@ -380,12 +407,49 @@
       repick
     ]);
 
+    const browserImportButtonEl = h('button', {
+      class: 'ytub-mini',
+      id: 'ytub-browser-import',
+      type: 'button',
+      text: 'Войти из браузера'
+    });
+
     const account = h('section', { class: 'ytub-section' }, [
       h('h2', { text: 'Аккаунт' }),
+      h('div', { class: 'ytub-row ytub-row-stack' }, [
+        h('div', { class: 'ytub-rowtext' }, [
+          h('div', { class: 'ytub-label', text: 'Вход в Google' }),
+          h('div', {
+            class: 'ytub-desc',
+            text: 'Подписки и история. Нужен выполненный вход в YouTube в одном из браузеров на этом компьютере (Chrome, Edge, Firefox, Opera, Brave, Яндекс, Vivaldi). Cookies читаются локально и никуда не отправляются.'
+          })
+        ]),
+        h('div', { class: 'ytub-inline ytub-browser-import' }, [
+          h('div', { class: 'ytub-selectwrap' }, [
+            h('select', {
+              class: 'ytub-select ytub-select-browser',
+              id: 'ytub-browser',
+              'aria-label': 'Браузер для импорта входа'
+            }, [
+              h('option', { value: 'auto', text: 'Авто (найти, где есть вход)' }),
+              h('option', { value: 'chrome', text: 'Chrome' }),
+              h('option', { value: 'edge', text: 'Edge' }),
+              h('option', { value: 'firefox', text: 'Firefox' }),
+              h('option', { value: 'brave', text: 'Brave' }),
+              h('option', { value: 'opera', text: 'Opera' }),
+              h('option', { value: 'yandex', text: 'Яндекс' }),
+              h('option', { value: 'vivaldi', text: 'Vivaldi' }),
+              h('option', { value: 'chromium', text: 'Chromium' })
+            ]),
+            h('span', { class: 'ytub-chev' }, [svgIcon('chevron', 14)])
+          ]),
+          browserImportButtonEl
+        ])
+      ]),
       settingsRow(
-        'Вход в Google',
-        'Подписки и история. Нужен выполненный вход в Firefox на этом компьютере.',
-        h('button', { class: 'ytub-mini', id: 'ytub-firefox', type: 'button', text: 'Войти через Firefox' })
+        'Предлагать вход',
+        'Показывать карточку входа при запуске, если YouTube не авторизован',
+        switchButton('ytub-offer-signin', 'Предлагать вход при запуске', true)
       ),
       h('p', {
         class: 'ytub-license',
@@ -655,6 +719,66 @@
       id: 'ytub-downloads-backdrop'
     });
 
+    const signInPromptEl = h('div', {
+      class: 'ytub-signin',
+      id: 'ytub-signin',
+      role: 'dialog',
+      'aria-modal': 'true',
+      'aria-labelledby': 'ytub-signin-title',
+      'aria-hidden': 'true'
+    }, [
+      h('header', { class: 'ytub-signin-head' }, [
+        h('div', { class: 'ytub-brand' }, [
+          h('span', { class: 'ytub-logo', 'aria-hidden': 'true' }, [svgIcon('logo', 9)]),
+          h('span', { class: 'ytub-title', id: 'ytub-signin-title', text: 'Войти в YouTube?' })
+        ]),
+        h('button', {
+          class: 'ytub-iconbtn',
+          id: 'ytub-signin-close',
+          type: 'button',
+          'aria-label': 'Закрыть предложение входа'
+        }, [svgIcon('close', 18)])
+      ]),
+      h('div', { class: 'ytub-signin-body' }, [
+        h('p', {
+          class: 'ytub-signin-text',
+          text: 'Импортируйте cookies из Chrome, Edge, Firefox или другого браузера — появятся подписки, история и «Смотреть позже». Cookies читаются локально и никуда не отправляются.'
+        }),
+        h('div', { class: 'ytub-selectwrap ytub-signin-field' }, [
+          h('select', {
+            class: 'ytub-select ytub-select-browser',
+            id: 'ytub-signin-browser',
+            'aria-label': 'Браузер для входа'
+          }, BROWSER_OPTIONS.map(([value, label]) => h('option', { value, text: label }))),
+          h('span', { class: 'ytub-chev' }, [svgIcon('chevron', 14)])
+        ]),
+        h('div', {
+          class: 'ytub-signin-status',
+          id: 'ytub-signin-status',
+          role: 'status',
+          'aria-live': 'polite'
+        })
+      ]),
+      h('div', { class: 'ytub-signin-actions' }, [
+        h('button', {
+          class: 'ytub-signin-primary',
+          id: 'ytub-signin-import',
+          type: 'button',
+          text: 'Войти из браузера'
+        }),
+        h('div', { class: 'ytub-signin-row' }, [
+          h('button', { class: 'ytub-mini', id: 'ytub-signin-later', type: 'button', text: 'Позже' }),
+          h('button', { class: 'ytub-signin-never', id: 'ytub-signin-never', type: 'button', text: 'Больше не предлагать' })
+        ])
+      ])
+    ]);
+
+    const signInPromptBackdropEl = h('div', {
+      class: 'ytub-signin-backdrop',
+      id: 'ytub-signin-backdrop',
+      'aria-hidden': 'true'
+    });
+
     return {
       backdrop: backdropEl,
       sheet: sheetEl,
@@ -663,7 +787,9 @@
       deferredSheet: deferredSheetEl,
       deferredToast: deferredToastEl,
       downloadsBackdrop: downloadsBackdropEl,
-      downloadsSheet: downloadsSheetEl
+      downloadsSheet: downloadsSheetEl,
+      signInPrompt: signInPromptEl,
+      signInPromptBackdrop: signInPromptBackdropEl
     };
   }
 
@@ -803,6 +929,11 @@
     .ytub-select:focus-visible { outline: 2px solid #3ea6ff; outline-offset: 2px; }
     .ytub-select:disabled { opacity: .45; cursor: default; }
     .ytub-select-quality { min-width: 96px; max-width: 110px; }
+    .ytub-row-stack { flex-direction: column; align-items: stretch; gap: 10px; }
+    .ytub-browser-import { gap: 8px; align-items: stretch; }
+    .ytub-browser-import .ytub-selectwrap { flex: 1 1 auto; min-width: 0; }
+    .ytub-select-browser { width: 100%; max-width: none; min-width: 0; }
+    .ytub-browser-import .ytub-mini { height: 34px; padding: 0 12px; flex: 0 0 auto; border-radius: 8px; }
 
     .ytub-num {
       width: 76px; height: 34px;
@@ -939,6 +1070,71 @@
       pointer-events: none;
     }
     .ytub-toast.ytub-show { opacity: 1; transform: translateY(0); }
+
+    .ytub-signin-backdrop {
+      position: fixed; inset: 0; z-index: 5;
+      background: rgba(0, 0, 0, .62);
+      opacity: 0; visibility: hidden;
+      transition: opacity .18s ease, visibility .18s ease;
+      pointer-events: none;
+    }
+    :host(.ytub-signin-open) .ytub-signin-backdrop {
+      opacity: 1; visibility: visible; pointer-events: auto;
+    }
+    .ytub-signin {
+      position: fixed; z-index: 6; top: 50%; left: 50%;
+      width: min(420px, calc(100vw - 32px));
+      max-height: calc(100vh - 48px);
+      overflow-y: auto;
+      display: flex; flex-direction: column;
+      background: #212121; color: #f1f1f1;
+      border: 1px solid #303030; border-radius: 14px;
+      box-shadow: 0 18px 60px rgba(0, 0, 0, .62);
+      font-family: Roboto, "Segoe UI", Arial, sans-serif;
+      opacity: 0; visibility: hidden;
+      transform: translate(-50%, -46%) scale(.98);
+      transition: opacity .18s ease, transform .18s ease, visibility 0s linear .18s;
+      pointer-events: none;
+    }
+    :host(.ytub-signin-open) .ytub-signin {
+      opacity: 1; visibility: visible;
+      transform: translate(-50%, -50%) scale(1);
+      transition: opacity .18s ease, transform .18s ease, visibility 0s;
+      pointer-events: auto;
+    }
+    .ytub-signin-head {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 12px; padding: 14px 14px 12px 20px;
+      border-bottom: 1px solid #303030;
+    }
+    .ytub-signin-body { display: flex; flex-direction: column; gap: 12px; padding: 16px 20px 6px; }
+    .ytub-signin-text { margin: 0; font-size: 13px; line-height: 19px; color: #cfcfcf; }
+    .ytub-signin-field { width: 100%; }
+    .ytub-signin-field .ytub-select { width: 100%; max-width: none; }
+    .ytub-signin-status { min-height: 17px; font-size: 12px; line-height: 17px; color: #aaa; overflow-wrap: anywhere; }
+    .ytub-signin-status[data-kind="busy"] { color: #ddd0a1; }
+    .ytub-signin-status[data-kind="error"] { color: #d9b1b1; }
+    .ytub-signin-actions { display: flex; flex-direction: column; gap: 8px; padding: 6px 20px 18px; }
+    .ytub-signin-primary {
+      height: 36px; padding: 0 14px;
+      border: 1px solid #303030; border-radius: 8px;
+      background: #272727; color: #f1f1f1;
+      font-size: 13px; cursor: pointer;
+      transition: background .16s ease, border-color .16s ease;
+    }
+    .ytub-signin-primary:hover { background: #303030; border-color: #454545; }
+    .ytub-signin-primary:focus-visible { outline: 2px solid #3ea6ff; outline-offset: 2px; }
+    .ytub-signin-primary:disabled { opacity: .45; cursor: default; }
+    .ytub-signin-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .ytub-signin-row .ytub-mini { height: 32px; padding: 0 12px; }
+    .ytub-signin-never {
+      padding: 6px 4px; border-radius: 6px;
+      background: none; color: #8f8f8f; font-size: 11.5px;
+      cursor: pointer; text-decoration: underline; text-underline-offset: 2px;
+    }
+    .ytub-signin-never:hover { color: #f1f1f1; }
+    .ytub-signin-never:focus-visible { outline: 2px solid #3ea6ff; outline-offset: 2px; }
+    .ytub-signin-never:disabled { opacity: .45; cursor: default; }
 
     #ytub-deferred-fallback { display: none; }
     #ytub-deferred-fallback.ytub-show { display: flex; }
@@ -4138,6 +4334,8 @@
     shadow.appendChild(shell.downloadsSheet);
     shadow.appendChild(shell.fallback);
     shadow.appendChild(shell.deferredToast);
+    shadow.appendChild(shell.signInPromptBackdrop);
+    shadow.appendChild(shell.signInPrompt);
 
     document.body.appendChild(host);
     document.documentElement.classList.add('ytunblock-ready');
@@ -4148,6 +4346,16 @@
     chip = shadow.getElementById('ytub-chip');
     chipText = shadow.getElementById('ytub-chip-text');
     strategySelect = shadow.getElementById('ytub-strategy');
+    browserSelect = shadow.getElementById('ytub-browser');
+    browserImportButton = shadow.getElementById('ytub-browser-import');
+    signInPrompt = shadow.getElementById('ytub-signin');
+    signInPromptBackdrop = shadow.getElementById('ytub-signin-backdrop');
+    signInPromptSelect = shadow.getElementById('ytub-signin-browser');
+    signInPromptImportButton = shadow.getElementById('ytub-signin-import');
+    signInPromptLaterButton = shadow.getElementById('ytub-signin-later');
+    signInPromptNeverButton = shadow.getElementById('ytub-signin-never');
+    signInPromptCloseButton = shadow.getElementById('ytub-signin-close');
+    signInPromptStatus = shadow.getElementById('ytub-signin-status');
     speedValue = shadow.getElementById('ytub-speed');
     speedButton = shadow.getElementById('ytub-speed-btn');
     autoQualitySelect = shadow.getElementById('ytub-auto-quality');
@@ -4208,6 +4416,7 @@
     bindSwitch('ytub-autostart', 'autoStartBypass');
     bindSwitch('ytub-auto-download', 'autoDownloadDeferred');
     bindSwitch('ytub-delete-watched', 'deleteWatchedDownloads');
+    bindSwitch('ytub-offer-signin', 'offerBrowserSignIn');
 
     if (autoQualitySelect) {
       autoQualitySelect.addEventListener('change', () => {
@@ -4261,18 +4470,92 @@
       post({ type: 'ytunblock:action', action: 'speedTest' });
     });
 
-    const firefoxButton = shadow.getElementById('ytub-firefox');
-    if (firefoxButton) {
-      firefoxButton.addEventListener('click', () => {
-        firefoxButton.disabled = true;
-        firefoxButton.textContent = 'Импортирую…';
-        post({ type: 'ytunblock:action', action: 'importFirefox' });
-        window.setTimeout(() => {
-          if (firefoxButton) {
-            firefoxButton.disabled = false;
-            firefoxButton.textContent = 'Войти через Firefox';
+    if (browserImportButton) {
+      browserImportButton.addEventListener('click', () => {
+        if (browserImportButton.disabled) {
+          return;
+        }
+        const browser = browserSelect ? browserSelect.value : 'auto';
+        browserImportButton.disabled = true;
+        if (browserSelect) {
+          browserSelect.disabled = true;
+        }
+        browserImportButton.textContent = 'Импортирую…';
+        post({ type: 'ytunblock:action', action: 'importBrowser', browser });
+        if (browserImportResetTimer) {
+          window.clearTimeout(browserImportResetTimer);
+        }
+        browserImportResetTimer = window.setTimeout(resetBrowserImportButton, 20000);
+      });
+    }
+
+    if (signInPromptBackdrop) {
+      signInPromptBackdrop.addEventListener('click', () => hideSignInPrompt());
+    }
+    if (signInPromptCloseButton) {
+      signInPromptCloseButton.addEventListener('click', () => hideSignInPrompt());
+    }
+    if (signInPromptLaterButton) {
+      signInPromptLaterButton.addEventListener('click', () => hideSignInPrompt());
+    }
+    if (signInPromptNeverButton) {
+      signInPromptNeverButton.addEventListener('click', () => {
+        hideSignInPrompt();
+        post({ type: 'ytunblock:set', key: 'offerBrowserSignIn', value: false });
+      });
+    }
+    if (signInPromptImportButton) {
+      signInPromptImportButton.addEventListener('click', () => {
+        if (signInPromptBusy) {
+          return;
+        }
+        const browser = signInPromptSelect ? signInPromptSelect.value : 'auto';
+        setSignInPromptBusy(true);
+        setSignInPromptStatus('Читаю cookies…', 'busy');
+        post({ type: 'ytunblock:action', action: 'importBrowser', browser });
+      });
+    }
+    if (signInPrompt) {
+      signInPrompt.addEventListener('keydown', (event) => {
+        event.stopPropagation();
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          hideSignInPrompt();
+          return;
+        }
+        if (event.key === 'Tab') {
+          const focusable = Array.from(
+            signInPrompt.querySelectorAll('button:not([disabled]), select:not([disabled])')
+          ).filter((element) => element.getClientRects().length > 0);
+          if (focusable.length === 0) {
+            return;
           }
-        }, 12000);
+          const first = focusable[0];
+          const last = focusable[focusable.length - 1];
+          const active = shadow.activeElement;
+          if (!event.shiftKey && active === last) {
+            event.preventDefault();
+            first.focus();
+          } else if (event.shiftKey && (active === first || active === signInPrompt)) {
+            event.preventDefault();
+            last.focus();
+          }
+          return;
+        }
+        if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && shadow.activeElement !== signInPromptSelect) {
+          const controls = [
+            signInPromptSelect,
+            signInPromptImportButton,
+            signInPromptLaterButton,
+            signInPromptNeverButton
+          ].filter((element) => element && !element.disabled);
+          const index = controls.indexOf(shadow.activeElement);
+          if (index >= 0) {
+            event.preventDefault();
+            const step = event.key === 'ArrowDown' ? 1 : -1;
+            controls[(index + step + controls.length) % controls.length].focus();
+          }
+        }
       });
     }
 
@@ -4340,7 +4623,11 @@
       if (event.key !== 'Escape') {
         return;
       }
-      if (state.qualityMenuOpen) {
+      if (state.signInPromptOpen) {
+        event.preventDefault();
+        event.stopPropagation();
+        hideSignInPrompt();
+      } else if (state.qualityMenuOpen) {
         closeQualityMenu();
       } else if (state.open) {
         close();
@@ -4450,6 +4737,145 @@
       } catch {
         /* ignore */
       }
+    }
+  }
+
+  function setSignInPromptStatus(text, kind) {
+    if (!signInPromptStatus) {
+      return;
+    }
+    signInPromptStatus.textContent = String(text || '');
+    signInPromptStatus.dataset.kind = kind || '';
+  }
+
+  function setSignInPromptBusy(busy) {
+    signInPromptBusy = !!busy;
+    for (const element of [
+      signInPromptSelect,
+      signInPromptImportButton,
+      signInPromptLaterButton,
+      signInPromptNeverButton,
+      signInPromptCloseButton
+    ]) {
+      if (element) {
+        element.disabled = signInPromptBusy;
+      }
+    }
+    if (signInPromptImportButton) {
+      signInPromptImportButton.textContent = signInPromptBusy ? 'Импортирую…' : 'Войти из браузера';
+    }
+  }
+
+  function populateSignInPromptBrowsers(list) {
+    if (!signInPromptSelect) {
+      return;
+    }
+    const previous = signInPromptSelect.value;
+    const options = Array.isArray(list) && list.length
+      ? [['auto', 'Авто (найти, где есть вход)']].concat(
+        list
+          .filter((item) => item && item.id && String(item.id) !== 'auto')
+          .map((item) => [String(item.id), String(item.name || item.id)])
+      )
+      : BROWSER_OPTIONS.slice();
+    if (options.length === 1) {
+      options.push(...BROWSER_OPTIONS.slice(1));
+    }
+    signInPromptSelect.textContent = '';
+    for (const [value, label] of options) {
+      signInPromptSelect.appendChild(h('option', { value, text: label }));
+    }
+    if (options.some(([value]) => value === previous)) {
+      signInPromptSelect.value = previous;
+    }
+  }
+
+  function showSignInPrompt(browsers) {
+    if (state.signInPromptDismissed) {
+      return 'dismissed';
+    }
+    if (!host || !signInPrompt) {
+      return 'missing';
+    }
+    populateSignInPromptBrowsers(browsers);
+    if (state.signInPromptOpen) {
+      return 'shown';
+    }
+    closeQualityMenu();
+    state.signInPromptOpen = true;
+    signInPromptLastFocus = shadow.activeElement || document.activeElement;
+    setSignInPromptBusy(false);
+    setSignInPromptStatus('', '');
+    host.classList.add('ytub-signin-open');
+    signInPrompt.setAttribute('aria-hidden', 'false');
+    if (signInPromptBackdrop) {
+      signInPromptBackdrop.setAttribute('aria-hidden', 'false');
+    }
+    if (signInPromptSelect) {
+      try {
+        signInPromptSelect.focus({ preventScroll: true });
+      } catch {
+        /* ignore */
+      }
+    }
+    for (const delay of [60, 220]) {
+      window.setTimeout(() => {
+        if (!state.signInPromptOpen || !signInPromptSelect || !signInPrompt) {
+          return;
+        }
+        const active = shadow.activeElement;
+        if (active && active !== host && signInPrompt.contains(active)) {
+          return;
+        }
+        try {
+          signInPromptSelect.focus({ preventScroll: true });
+        } catch {
+          /* ignore */
+        }
+      }, delay);
+    }
+    return 'shown';
+  }
+
+  function hideSignInPrompt(dismissed) {
+    if (dismissed !== false) {
+      state.signInPromptDismissed = true;
+    }
+    if (!state.signInPromptOpen || !host || !signInPrompt) {
+      return 'hidden';
+    }
+    state.signInPromptOpen = false;
+    host.classList.remove('ytub-signin-open');
+    signInPrompt.setAttribute('aria-hidden', 'true');
+    if (signInPromptBackdrop) {
+      signInPromptBackdrop.setAttribute('aria-hidden', 'true');
+    }
+    setSignInPromptBusy(false);
+    setSignInPromptStatus('', '');
+    const previous = signInPromptLastFocus;
+    signInPromptLastFocus = null;
+    if (previous && previous.isConnected && typeof previous.focus === 'function'
+      && !state.open && !state.deferredOpen && !state.downloadsOpen) {
+      try {
+        previous.focus({ preventScroll: true });
+      } catch {
+        /* ignore */
+      }
+    }
+    return 'hidden';
+  }
+
+  function resetBrowserImportButton() {
+    if (browserImportResetTimer) {
+      window.clearTimeout(browserImportResetTimer);
+      browserImportResetTimer = 0;
+    }
+    if (browserImportButton) {
+      browserImportButton.disabled = false;
+      browserImportButton.textContent = 'Войти из браузера';
+    }
+    if (browserSelect) {
+      browserSelect.disabled = false;
     }
   }
 
@@ -4750,6 +5176,32 @@
     applyUpdateStatus(text);
   };
 
+  window.__ytubShowSignInPrompt = function (browsers) {
+    return showSignInPrompt(browsers);
+  };
+
+  window.__ytubHideSignInPrompt = function () {
+    return hideSignInPrompt();
+  };
+
+  window.__ytubBrowserImportResult = function (result) {
+    resetBrowserImportButton();
+    const data = result || {};
+    if (!state.signInPromptOpen) {
+      return 'idle';
+    }
+    if (data.success) {
+      hideSignInPrompt();
+      return 'closed';
+    }
+    setSignInPromptBusy(false);
+    setSignInPromptStatus(
+      String(data.message || 'Не удалось импортировать cookies. Попробуйте другой браузер.'),
+      'error'
+    );
+    return 'error';
+  };
+
   window.YtUnblock = {
     open,
     close,
@@ -4773,6 +5225,8 @@
     },
     _debug: {
       menuFound: () => state.menuFound,
+      signInPromptOpen: () => state.signInPromptOpen,
+      signInPromptDismissed: () => state.signInPromptDismissed,
       injectMenu,
       fallback: () => fallback,
       open,

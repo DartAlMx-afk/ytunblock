@@ -11,7 +11,11 @@ public sealed record FirefoxCookie(
     string Path,
     long ExpiryUnix,
     bool IsSecure,
-    bool IsHttpOnly);
+    bool IsHttpOnly)
+{
+    /// <summary>Unix seconds from moz_cookies.lastAccessed (0 when unavailable).</summary>
+    public long LastAccessUnix { get; init; }
+}
 
 /// <summary>
 /// Read-only access to Firefox's cookies.sqlite through the Windows-bundled
@@ -81,12 +85,25 @@ public static class FirefoxCookieReader
                 return result;
             }
 
-            const string sql =
+            const string sqlWithAccess =
+                "SELECT host, name, value, path, expiry, isSecure, isHttpOnly, lastAccessed FROM moz_cookies";
+            const string sqlLegacy =
                 "SELECT host, name, value, path, expiry, isSecure, isHttpOnly FROM moz_cookies";
-            if (sqlite3_prepare_v2(db, sql, -1, out statement, IntPtr.Zero) != 0)
+
+            var hasLastAccess = sqlite3_prepare_v2(db, sqlWithAccess, -1, out statement, IntPtr.Zero) == 0;
+            if (!hasLastAccess)
             {
-                log?.Warn($"Firefox cookies: query failed ({Error(db)})");
-                return result;
+                if (statement != IntPtr.Zero)
+                {
+                    sqlite3_finalize(statement);
+                    statement = IntPtr.Zero;
+                }
+
+                if (sqlite3_prepare_v2(db, sqlLegacy, -1, out statement, IntPtr.Zero) != 0)
+                {
+                    log?.Warn($"Firefox cookies: query failed ({Error(db)})");
+                    return result;
+                }
             }
 
             var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -99,6 +116,7 @@ public static class FirefoxCookieReader
                 var expiry = sqlite3_column_int64(statement, 4);
                 var secure = sqlite3_column_int(statement, 5) != 0;
                 var httpOnly = sqlite3_column_int(statement, 6) != 0;
+                var lastAccess = hasLastAccess ? sqlite3_column_int64(statement, 7) : 0;
 
                 if (string.IsNullOrWhiteSpace(host)
                     || string.IsNullOrWhiteSpace(name)
@@ -115,7 +133,10 @@ public static class FirefoxCookieReader
                     string.IsNullOrWhiteSpace(path) ? "/" : path,
                     expiry,
                     secure,
-                    httpOnly));
+                    httpOnly)
+                {
+                    LastAccessUnix = NormalizeTimestamp(lastAccess)
+                });
             }
         }
         catch (Exception ex)
@@ -156,6 +177,17 @@ public static class FirefoxCookieReader
         }
 
         return false;
+    }
+
+    /// <summary>lastAccessed is Unix milliseconds in modern Firefox and seconds in older builds.</summary>
+    private static long NormalizeTimestamp(long value)
+    {
+        if (value <= 0)
+        {
+            return 0;
+        }
+
+        return value > 10_000_000_000L ? value / 1000 : value;
     }
 
     private static string? ColumnText(IntPtr statement, int index)

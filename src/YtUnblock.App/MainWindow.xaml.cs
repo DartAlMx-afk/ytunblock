@@ -78,6 +78,10 @@ public partial class MainWindow : Window
     private bool _probing;
     private bool _probeSucceeded;
     private bool _speedBusy;
+    private bool _browserImportBusy;
+    private bool _signInPromptShownThisRun;
+    private bool _signInPromptDismissedThisRun;
+    private bool _signInPromptChecking;
     private bool _serviceUnavailable;
     private bool _startupFinished;
     private bool _exitRequested;
@@ -1047,6 +1051,8 @@ public partial class MainWindow : Window
                     {
                         await TryOpenSettingsAsync(attempts: 1);
                     }
+
+                    _ = MaybeShowSignInPromptAsync();
                     break;
 
                 case "ytunblock:set":
@@ -1071,6 +1077,7 @@ public partial class MainWindow : Window
 
                 case "ytunblock:ready":
                     _log.Info("In-page script ready");
+                    _ = MaybeShowSignInPromptAsync();
                     break;
 
                 case "ytunblock:scriptError":
@@ -1295,6 +1302,23 @@ public partial class MainWindow : Window
                     ? "Просмотренные видео будут удаляться с компьютера."
                     : "Скачанные файлы останутся после просмотра.");
                 break;
+
+            case "offerBrowserSignIn":
+                _settings.OfferBrowserSignIn = value;
+                _settingsStore.Save(_settings);
+                _log.Info($"Setting offerBrowserSignIn = {value}");
+                if (!value)
+                {
+                    _signInPromptDismissedThisRun = true;
+                    _ = HideSignInPromptAsync();
+                    SetToast("Предложение входа при запуске выключено.");
+                }
+                else
+                {
+                    SetToast("Предложение входа при запуске включено.");
+                }
+
+                break;
         }
 
         UpdateStatusUi();
@@ -1327,8 +1351,12 @@ public partial class MainWindow : Window
                 OpenLogs();
                 break;
 
+            case "importBrowser":
+                await ImportBrowserAsync(ReadString(root, "browser"));
+                break;
+
             case "importFirefox":
-                await ImportFirefoxAsync();
+                await ImportBrowserAsync("firefox");
                 break;
 
             case "checkUpdate":
@@ -1964,10 +1992,11 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Firefox is the only realistic source of a Google session here: WebView2 has
-    /// its own cookie jar and no profile to reuse. Values are never logged.
+    /// Imports Google/YouTube cookies from a local browser (or Auto = the browser with
+    /// the most usable cookies) into WebView2. Reading and decryption run on a worker
+    /// thread; CookieManager calls resume on the UI thread. Values are never logged.
     /// </summary>
-    private async Task ImportFirefoxAsync()
+    private async Task ImportBrowserAsync(string? browserId)
     {
         var core = Browser.CoreWebView2;
         if (!_browserInitialized || core is null)
@@ -1976,20 +2005,228 @@ public partial class MainWindow : Window
             return;
         }
 
-        SetToast("Читаю cookies Firefox…");
-        var result = await FirefoxCookieImporter.ImportAsync(core, _log);
-        if (result.Ok)
+        if (_browserImportBusy)
         {
-            _log.Info($"Firefox sign-in import: {result.Imported} cookies from {result.ProfileName}; reloading YouTube");
-            SetToast($"Cookies импортированы ({result.Imported}). Обновляю YouTube…");
-            core.Navigate("https://www.youtube.com/");
+            return;
         }
-        else
+
+        _browserImportBusy = true;
+        var requested = BrowserCookieImporter.Resolve(browserId);
+        try
         {
-            SetToast(result.Message);
+            SetToast(requested.IsAuto ? "Читаю cookies браузеров…" : $"Читаю cookies {requested.DisplayName}…");
+            var result = await BrowserCookieImporter.ImportAsync(core, requested.Id, _log);
+            if (result.Success)
+            {
+                _log.Info(
+                    $"Browser sign-in import: {result.Imported} cookies from {result.BrowserName} " +
+                    $"(undecrypted {result.Undecrypted}, skipped {result.Skipped}); reloading YouTube");
+                _signInPromptDismissedThisRun = true;
+                SetToast($"Cookies импортированы ({result.Imported}). Обновляю YouTube…");
+                await ReportBrowserImportResultAsync(core, result);
+                await HideSignInPromptAsync();
+                core.Navigate("https://www.youtube.com/");
+            }
+            else
+            {
+                SetToast(result.Message);
+                await ReportBrowserImportResultAsync(core, result);
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Error("Browser cookie import failed", ex);
+            const string failure = "Не удалось прочитать cookies браузера. Подробности в журнале.";
+            SetToast(failure);
+            await ReportBrowserImportResultAsync(core, new BrowserImportResult(
+                false, requested.Id, requested.DisplayName, 0, 0, 0, 0, "", failure));
+        }
+        finally
+        {
+            _browserImportBusy = false;
         }
 
         await PushStateAsync();
+    }
+
+    /// <summary>Backward-compatible entry point for the old Firefox-only action.</summary>
+    private Task ImportFirefoxAsync()
+    {
+        return ImportBrowserAsync("firefox");
+    }
+
+    /// <summary>
+    /// Auth cookies that only appear after a successful YouTube/Google sign-in. Weak
+    /// identifiers that anonymous visitors also receive (PREF, VISITOR_INFO1_LIVE,
+    /// YSC, CONSENT, NID) are deliberately not in this set. Cookie values are only
+    /// checked for emptiness and never logged.
+    /// </summary>
+    private static readonly HashSet<string> AuthCookieNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "LOGIN_INFO",
+        "SAPISID",
+        "__Secure-1PAPISID",
+        "__Secure-3PAPISID",
+        "__Secure-1PSID",
+        "__Secure-3PSID",
+        "__Secure-1PSIDTS",
+        "__Secure-3PSIDTS"
+    };
+
+    private static async Task<bool> IsYouTubeSignedInAsync(CoreWebView2 core)
+    {
+        foreach (var uri in new[] { "https://www.youtube.com/", "https://www.google.com/" })
+        {
+            try
+            {
+                var cookies = await core.CookieManager.GetCookiesAsync(uri);
+                foreach (var cookie in cookies)
+                {
+                    if (AuthCookieNames.Contains(cookie.Name) && !string.IsNullOrEmpty(cookie.Value))
+                    {
+                        return true;
+                    }
+                }
+            }
+            catch
+            {
+                // A cookie query failure must not crash the startup flow.
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Offers browser cookie import once per app run when YouTube is loaded, the window
+    /// is actually visible (not minimized / tray), the user is not signed in, the
+    /// OfferBrowserSignIn setting is on and at least one browser profile was found.
+    /// "Позже" and "Больше не предлагать" both end the offer for this run; the latter
+    /// also saves OfferBrowserSignIn=false.
+    /// </summary>
+    private async Task MaybeShowSignInPromptAsync()
+    {
+        if (_signInPromptChecking || _signInPromptShownThisRun || _signInPromptDismissedThisRun)
+        {
+            return;
+        }
+
+        if (!_settings.OfferBrowserSignIn || _exitRequested || !_browserInitialized || _browserFailed || !_navigationCompleted)
+        {
+            return;
+        }
+
+        if (!IsVisible
+            || WindowState == WindowState.Minimized
+            || _overlayMode != OverlayMode.None
+            || StartOverlay.Visibility == Visibility.Visible)
+        {
+            return;
+        }
+
+        var core = Browser.CoreWebView2;
+        if (core is null)
+        {
+            return;
+        }
+
+        var source = core.Source ?? "";
+        if (!Uri.TryCreate(source, UriKind.Absolute, out var uri)
+            || !(uri.Host.Equals("youtube.com", StringComparison.OrdinalIgnoreCase)
+                 || uri.Host.EndsWith(".youtube.com", StringComparison.OrdinalIgnoreCase)))
+        {
+            return;
+        }
+
+        _signInPromptChecking = true;
+        try
+        {
+            if (await IsYouTubeSignedInAsync(core))
+            {
+                _log.Info("Startup sign-in offer skipped: user is already signed in");
+                _signInPromptDismissedThisRun = true;
+                return;
+            }
+
+            if (!_settings.OfferBrowserSignIn || !IsVisible || WindowState == WindowState.Minimized || _exitRequested)
+            {
+                return;
+            }
+
+            var browsers = await Task.Run(() => BrowserCookieImporter.DetectInstalledBrowsers());
+            if (browsers.Count == 0)
+            {
+                _log.Info("Startup sign-in offer skipped: no browser profiles with cookies found");
+                _signInPromptDismissedThisRun = true;
+                return;
+            }
+
+            if (!_settings.OfferBrowserSignIn
+                || !IsVisible
+                || WindowState == WindowState.Minimized
+                || _exitRequested
+                || _overlayMode != OverlayMode.None)
+            {
+                return;
+            }
+
+            var payload = JsonSerializer.Serialize(browsers.Select(b => new { id = b.Id, name = b.DisplayName }));
+            var shown = await core.ExecuteScriptAsync(
+                $"window.__ytubShowSignInPrompt&&window.__ytubShowSignInPrompt({payload})");
+            if (shown.Contains("shown", StringComparison.Ordinal))
+            {
+                _signInPromptShownThisRun = true;
+                _log.Info($"Startup sign-in offer shown ({browsers.Count} browser(s) with profiles)");
+            }
+            else if (shown.Contains("dismissed", StringComparison.Ordinal))
+            {
+                _signInPromptDismissedThisRun = true;
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"Startup sign-in offer failed: {ex.GetType().Name}");
+        }
+        finally
+        {
+            _signInPromptChecking = false;
+        }
+    }
+
+    private async Task HideSignInPromptAsync()
+    {
+        try
+        {
+            var core = Browser.CoreWebView2;
+            if (core is not null)
+            {
+                await core.ExecuteScriptAsync("window.__ytubHideSignInPrompt&&window.__ytubHideSignInPrompt()");
+            }
+        }
+        catch
+        {
+            // The page may be navigating; nothing to hide then.
+        }
+    }
+
+    private static async Task ReportBrowserImportResultAsync(CoreWebView2 core, BrowserImportResult result)
+    {
+        try
+        {
+            var payload = JsonSerializer.Serialize(new
+            {
+                success = result.Success,
+                imported = result.Imported,
+                browser = result.BrowserName,
+                message = result.Message
+            });
+            await core.ExecuteScriptAsync(
+                $"window.__ytubBrowserImportResult&&window.__ytubBrowserImportResult({payload})");
+        }
+        catch
+        {
+            // The page may already be navigating away.
+        }
     }
 
     private async Task MeasureSpeedAsync()
@@ -3167,6 +3404,7 @@ public partial class MainWindow : Window
                 autoDownloadQuality = NormalizeQuality(_settings.AutoDownloadQuality),
                 autoDownloadMaxMB = ClampMaxMb(_settings.AutoDownloadMaxMB),
                 deleteWatchedDownloads = _settings.DeleteWatchedDownloads,
+                offerBrowserSignIn = _settings.OfferBrowserSignIn,
                 bypassEnabled = _winws.Status is WinwsStatus.On or WinwsStatus.Starting,
                 serviceAvailable = _winws.IsServiceAvailable
             },
@@ -3783,13 +4021,16 @@ public partial class MainWindow : Window
                 await Task.Delay(900);
                 var clicked = await core.ExecuteScriptAsync(
                     "(function(){var root=document.getElementById('ytub-root');" +
-                    "var button=root&&root.shadowRoot&&root.shadowRoot.getElementById('ytub-firefox');" +
+                    "var button=root&&root.shadowRoot&&" +
+                    "(root.shadowRoot.getElementById('ytub-browser-import')||root.shadowRoot.getElementById('ytub-firefox'));" +
                     "if(!button)return 'missing';button.click();return 'clicked';})()");
-                _log.Info($"Firefox import click: {clicked}");
+                _log.Info($"Browser import click: {clicked}");
                 await Task.Delay(6000);
 
-                var cookieNames = await core.ExecuteScriptAsync("document.cookie");
-                _log.Info($"Cookies visible on YouTube after import: {cookieNames}");
+                var cookieCount = await core.ExecuteScriptAsync(
+                    "(function(){var parts=String(document.cookie||'').split(';').map(function(s){return s.trim();})" +
+                    ".filter(Boolean);return String(parts.length);})()");
+                _log.Info($"Visible non-HttpOnly cookie count on YouTube after import: {cookieCount}");
                 await core.ExecuteScriptAsync(
                     "document.cookie='ytub_test=; Max-Age=0; path=/; domain=.youtube.com'");
             }

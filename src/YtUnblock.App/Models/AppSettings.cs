@@ -85,6 +85,10 @@ public sealed class AppSettings
     [JsonPropertyName("launchWithWindows")]
     public bool LaunchWithWindows { get; set; }
 
+    /// <summary>Offer to import browser cookies at startup when YouTube is not signed in.</summary>
+    [JsonPropertyName("offerBrowserSignIn")]
+    public bool OfferBrowserSignIn { get; set; } = true;
+
     /// <summary>Hide to the tray instead of the taskbar when minimised.</summary>
     [JsonPropertyName("minimizeToTray")]
     public bool MinimizeToTray { get; set; }
