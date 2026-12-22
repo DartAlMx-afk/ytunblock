@@ -113,6 +113,9 @@ class WebShellActivity :
     private var tunnelWatchJob: Job? = null
     private var eventsJob: Job? = null
     private var statusJob: Job? = null
+    /** Отложенная пауза WebView после ухода в фон (см. onPause). */
+    private var webPauseJob: Job? = null
+    private var webPaused = false
 
     private var proxyApplied = false
     /** Идёт намеренный перезапуск туннеля — падение порта в это время не ошибка. */
@@ -207,8 +210,19 @@ class WebShellActivity :
     override fun onResume() {
         super.onResume()
         inForeground = true
-        if (::webView.isInitialized) runCatching { webView.onResume() }
+        WebPlayback.setAppInBackground(false)
+        webPauseJob?.cancel()
+        webPauseJob = null
+        if (webPaused && ::webView.isInitialized) {
+            runCatching { webView.onResume() }
+            webPaused = false
+        }
         startEventPump()
+        // Страховка к visibilitychange: вернуть тикер страницы и снять латч
+        // скрытия, если WebView не прислал событие visible.
+        if (::webView.isInitialized) {
+            webView.evaluateJavascript(ON_SHOWN_JS, null)
+        }
         focusWebView()
         reconcileAutoBackground()
         // Вернулись из настроек разрешения на установку — доустановим скачанный APK.
@@ -216,27 +230,51 @@ class WebShellActivity :
     }
 
     override fun onPause() {
-        // В фоне не крутим опрос состояния плеера и не дёргаем JS.
+        // В фоне не крутим опрос состояния плеера.
+        val hidden = ::webView.isInitialized && !isFinishing && !isDestroyed
         pageVisible = false
         inForeground = false
+        WebPlayback.setAppInBackground(true)
         eventsJob?.cancel()
         eventsJob = null
-        if (::webView.isInitialized) runCatching { webView.onPause() }
+        // Авто-фон запускаем ДО любых пауз/очисток и до super.onPause(): пока
+        // Activity ещё на переднем плане, JS и мост живы, а на Android 12
+        // старт foreground-сервиса плеера разрешён. WebView.onPause() сразу
+        // здесь не вызываем: он останавливает JS-таймеры страницы, и
+        // __ytuOnHidden / BG_PAUSE_JS могут не успеть до старта плеера.
+        if (hidden) runCatching { webView.evaluateJavascript(ON_HIDDEN_JS, null) }
         runCatching { CookieManager.getInstance().flush() }
+        // Паузу WebView откладываем: даём ON_HIDDEN_JS и BG_PAUSE_JS отработать
+        // в живом JS, затем останавливаем рендер/таймеры и отпускаем audio
+        // focus Chromium. Он всё равно может кратко перезапросить фокус уже
+        // после старта ExoPlayer — этот случай обрабатывает PlaybackService
+        // (возврат фокуса при AUDIOFOCUS_LOSS в фоне). onResume отменяет
+        // отложенную паузу или возобновляет WebView.
+        webPauseJob?.cancel()
+        webPauseJob = scope.launch {
+            delay(WEB_PAUSE_DELAY_MS)
+            webPauseJob = null
+            if (!inForeground && !isFinishing && !isDestroyed && ::webView.isInitialized) {
+                runCatching { webView.onPause() }
+                webPaused = true
+            }
+        }
         super.onPause()
     }
 
     override fun onStop() {
         super.onStop()
-        // Страховка к visibilitychange в странице: экран погас или ушли в Home.
-        // JS идемпотентен и сам решает, играет ли видео; при выходе (Back) не трогаем.
+        // Повторная страховка к visibilitychange и onPause: экран погас или
+        // ушли в Home. JS идемпотентен (hiddenBgSent) и сам решает, играет ли
+        // видео; при выходе (Back) не трогаем.
         if (::webView.isInitialized && !isFinishing && !isDestroyed) {
-            webView.evaluateJavascript(ON_HIDDEN_JS, null)
+            runCatching { webView.evaluateJavascript(ON_HIDDEN_JS, null) }
         }
     }
 
     override fun onDestroy() {
         pageVisible = false
+        WebPlayback.setAppInBackground(false)
         WebPlayback.setPageControl(null)
         if (::bridge.isInitialized) {
             bridge.setBackgroundHandler(null)
@@ -1471,6 +1509,9 @@ class WebShellActivity :
         /** Первый запуск включает подбор стратегии (до 40 с) + старт ciadpi. */
         const val TUNNEL_TIMEOUT_MS = 60_000L
 
+        /** Задержка webView.onPause() после onPause: JS успевает отправить авто-фон. */
+        const val WEB_PAUSE_DELAY_MS = 350L
+
         /** Мобильный Chrome: по UA с "; wv" YouTube отдаёт урезанную страницу. */
         const val MOBILE_UA =
             "Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 " +
@@ -1484,10 +1525,15 @@ class WebShellActivity :
                 "{try{all[i].muted=true;}catch(e){}}" +
                 "return JSON.stringify({ok:true,positionMs:t});})()"
 
-        // Страховка к visibilitychange: экран погас или ушли в Home. JS сам
-        // проверяет, реально ли играет видео, и один раз просит авто-фон.
+        // Страховка к visibilitychange: экран погас или ушли в Home (вызывается
+        // из onPause до пауз WebView и повторно из onStop). JS сам проверяет,
+        // реально ли играет видео, и один раз просит авто-фон.
         const val ON_HIDDEN_JS =
             "(function(){try{window.__ytuOnHidden&&window.__ytuOnHidden()}catch(e){}})()"
+
+        // Страховка к visibilitychange visible при возврате в приложение.
+        const val ON_SHOWN_JS =
+            "(function(){try{window.__ytuOnShown&&window.__ytuOnShown()}catch(e){}})()"
 
         /** Код запроса POST_NOTIFICATIONS в WebShellActivity. */
         const val REQUEST_NOTIFICATIONS = 2001

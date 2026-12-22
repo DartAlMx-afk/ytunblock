@@ -82,22 +82,36 @@ window.YtuNativeEvent(json: string)                                // вызов
 ### Авто-фон при скрытии страницы
 
 Чтобы звук не прерывался при выключении экрана, Home и переключении приложения, страница сама
-инициирует `background`, но только если на странице прямо сейчас играет видео.
-Решение принимает `maybeAutoBackground()`; все триггеры идемпотентны в пределах одного скрытия.
+инициирует `background`, если на странице прямо сейчас играет видео **или** оно играло совсем
+недавно. Решение принимает `maybeAutoBackground()`; все триггеры идемпотентны в пределах одного
+скрытия.
 
 - Триггеры: `visibilitychange` при `document.hidden === true`; `pagehide`; глобальная синхронная
-  `window.__ytuOnHidden()` — страховка из нативного `onStop()` (WebView может не прислать
-  `visibilitychange` при погашенном экране).
+  `window.__ytuOnHidden()` — вызывается нативным `onPause()` **до** `webView.onPause()` и любых
+  очисток, пока Activity ещё на переднем плане и JS/мост живы, и повторно из `onStop()` как
+  страховка (WebView может не прислать `visibilitychange` при погашенном экране).
+- Снимок «реально играло» (`state.lastPlaying`): `{videoId, title, channel, positionMs, at}`.
+  Обновляется только когда страница видима (`!document.hidden`) и найден играющий `<video>`
+  (`!paused && !ended && currentTime > 0`): в `tick()` раз в 700 мс и по медиа-событиям
+  `play`/`playing`/`timeupdate` (capture-слушатели на `document`, чтобы не зависеть от 700-мс тика).
+  На паузе/в скрытии снимок не обновляется и не перезаписывается. Сбрасывается в
+  `__ytuResumeFromBackground`.
 - Условия запуска (все обязательны):
-  - скрипт запущен, `state.ctx` существует и `state.ctx.videoId` не пуст;
+  - скрипт запущен, `state.ctx.videoId` не пуст (если контекст ещё не обновился после SPA-перехода,
+    берётся свежий `getContext()` по URL);
   - путь страницы `/watch` (с `/`), `/shorts/<id>` или `/live/<id>`; `/embed/...` и `youtu.be`
     без редиректа игнорируются; контекст сверяется с текущим URL (при расхождении берётся свежий);
-  - найден `<video>` (перебор `document.querySelectorAll('video')`) с `!paused && !ended && currentTime > 0`;
-    если видео нет, оно на паузе или `currentTime === 0` — ничего не происходит;
+  - есть играющий `<video>` (`!paused && !ended && currentTime > 0`) **или** снимок
+    `state.lastPlaying` для этого же `videoId` не старше `BG_PLAYING_GRACE_MS = 4000` мс.
+    Это важно на реальном YouTube: по `visibilitychange` он сам ставит видео на паузу (иногда
+    сбрасывая `currentTime`/элемент) раньше нашего обработчика — свежий снимок всё равно
+    запускает фон. Если пользователь поставил паузу заранее (снимку больше ~4 с), фон не стартует;
   - не активен `state.bgPending` (авто-запуск уже идёт);
   - `state.player` не сообщает уже играющий (`playing`) или `resolving` фоновый плеер с тем же `videoId`;
   - в этом скрытии авто-фон ещё не отправлялся (`state.hiddenBgSent === false`).
-- Payload: `{videoId, title, channel, positionMs: Math.round(currentTime * 1000), auto: true}`.
+- Payload: `{videoId, title, channel, positionMs, auto: true}`. `positionMs` — текущая позиция
+  `<video>` (если элемент ещё есть и `currentTime > 0`), иначе сохранённая из снимка. `title`/`channel`
+  берутся со страницы, а при пустом/сменившемся DOM — из снимка; они же дописываются в `state.ctx`.
 - Латч `state.hiddenBgSent` ставится до синхронного вызова моста. Повторные триггеры в том же
   скрытии (`visibilitychange` + `pagehide` + `__ytuOnHidden`) возвращают `false` и второй `background`
   не шлют. Латч сбрасывается при возврате в foreground (`visibilitychange` с `hidden === false`)
@@ -108,13 +122,30 @@ window.YtuNativeEvent(json: string)                                // вызов
   только `log("warn", "inject:auto-bg: ...")`.
 - Нативный слой сам ставит страницу на паузу и mute; страница только
   инициирует команду и не мешает существующему ожиданию события.
+- Нативный `WebShellActivity.onPause()` вызывает `ON_HIDDEN_JS` до `super.onPause()`, затем
+  откладывает `webView.onPause()` на `WEB_PAUSE_DELAY_MS = 350` мс, чтобы `ON_HIDDEN_JS` и
+  `BG_PAUSE_JS` успели отработать в живом JS и Chromium отпустил audio focus. `onResume()` отменяет
+  отложенную паузу (или вызывает `webView.onResume()`), шлёт `ON_SHOWN_JS` и делает возврат
+  (`reconcileAutoBackground`). `WebPlayback.setAppInBackground(true/false)` сообщает
+  `PlaybackService`, что приложение в фоне.
+- Audio focus в web-оболочке: Chromium (WebView в том же процессе) на скрытии страницы может
+  на мгновение перезапросить и отпустить audio focus уже после старта ExoPlayer. ExoPlayer получает
+  `AUDIOFOCUS_LOSS` (`PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS`) и встаёт на паузу.
+  `PlaybackService` в этом случае (приложение в фоне, потеря в пределах
+  `WEB_FOCUS_RACE_WINDOW_MS = 4000` мс после старта/`BUFFERING`/`READY`/`isPlaying`) через
+  `WEB_FOCUS_RETRY_MS = 300` мс возвращает фокус и вызывает `player.play()`. В лог пишутся
+  `player: фон: AUDIOFOCUS_LOSS от WebView — возвращаем звук` (и `YtuPlaybackService`).
+  Если Android 12 запретил foreground `mediaPlayback`, `MediaSessionService.Listener`
+  `onForegroundServiceStartNotAllowedException()` пишет предупреждение в `YtuDiag` (`player: ...`)
+  и не роняет приложение (звук идёт на привязанном сервисе).
 - Опрос статуса скачивания (`pollDownloadState()`/`pollCardDownloads()` в `tick`) на авто-фон не влияет.
 
 Глобальные функции для нативного слоя:
 
 | Функция | Назначение |
 |---|---|
-| `window.__ytuOnHidden(): boolean` | синхронная страховка из `onStop()`; `true` — авто-команда `background` отправлена этим вызовом, `false` — нет (не видео, видео не играет, уже идёт запуск или уже отправлено в этом скрытии) |
+| `window.__ytuOnHidden(): boolean` | синхронная страховка из `onPause()`/`onStop()`; `true` — авто-команда `background` отправлена этим вызовом, `false` — нет (не видео, видео не играет/снимок устарел, уже идёт запуск или уже отправлено в этом скрытии) |
+| `window.__ytuOnShown(): boolean` | синхронная страховка из `onResume()`: если страница видима (`!document.hidden`), перезапускает тикер (если он остановлен), сбрасывает `hiddenBgSent` и продлевает `bgTimer` до `BG_TIMEOUT_RESOLVING`; если `document.hidden` ещё true — коротко повторяет попытку (до 10 раз по 300 мс). Возвращает `!document.hidden` |
 | `window.__ytuResumeFromBackground(positionMs, play): boolean` | вернуть воспроизведение на страницу: для всех `<video>` снимает mute (`muted = false` и удаление атрибута `muted`), при конечном `positionMs > 0` выставляет `currentTime = positionMs / 1000`, при `play !== false` вызывает `v.play()` (promise `.catch` игнорируется); сбрасывает состояние фонового ожидания/подсветки (`bgPending`, `bgVideoId`, таймер, `state.player = null`, `updatePlayerUi()`) и латч скрытия. Возвращает `true`, если найден хотя бы один `<video>` и удалось снять mute; иначе `false`. `YtuNative.pageAction('stop')` не вызывает — нативный слой останавливает ExoPlayer сам, если получил `true`. |
 | `window.YtuClosePanel(): boolean` | закрыть шторку, если она открыта (для нативной кнопки back до `goBack()`); `true` — шторка была закрыта |
 
@@ -128,7 +159,7 @@ window.YtuNativeEvent(json: string)                                // вызов
 ```json
 {
   "ok": true,
-  "version": "1.2.3",
+  "version": "1.2.4",
   "tunnel": true,
   "httpPort": 1080,
   "signedIn": true,
@@ -534,8 +565,11 @@ box-shadow:0 -16px 40px rgba(0,0,0,0.5)`. Стиль повторяет утве
   прошло больше 3 с (страховка от SPA-перерисовок без наблюдаемых мутаций).
 - Перехват `history.pushState` / `replaceState` (однократно, guard), плюс `popstate`, `hashchange`,
   `yt-navigate-start` (закрывает шторку), `yt-navigate-finish` (`onUrlChanged` + `ensureEmbedded`).
-- Интервал 700 мс (`tick`): останавливается при `document.hidden`/`pagehide` и возобновляется при `visibilitychange`
-  (visible)/`pageshow`. `onUrlChanged(false)`; при смене `isCompact()`/`isWide()` — `applyLayout()`;
+- Интервал 700 мс (`tick`): останавливается при `document.hidden`/`pagehide` (и в `__ytuOnShown()`/`pageshow`
+  перезапускается, если был остановлен) и возобновляется при `visibilitychange` (visible)/`pageshow`.
+  `onUrlChanged(false)`; `rememberPlaying()` обновляет снимок играющего видео (см. «Авто-фон при скрытии
+  страницы»; дополнительные медиа-события `play`/`playing`/`timeupdate` с capture на `document` обновляют
+  его между тиками); при смене `isCompact()`/`isWide()` — `applyLayout()`;
   при смене fullscreen — `render()`; если `#ytu-root` отсоединён — `cleanupEmbedded()` + пересборка UI;
   `pollDownloadState()`; `pollCardDownloads()` (троттлинг-опрос `isDownloaded` для активных скачиваний с карточек);
   проверка устаревания `lastCardScan` (>3 с → `cardsDirty`); `ensureEmbedded()` (каждые 700 мс — троттлинг повторных
@@ -548,7 +582,7 @@ box-shadow:0 -16px 40px rgba(0,0,0,0.5)`. Стиль повторяет утве
   экрана (`visibilitychange` foreground) сбрасывается латч авто-фона `hiddenBgSent`, флаги и состояние плеера обновляются
   повторно, кэш флагов карточек сбрасывается и перепроверяются только видимые карточки (`revalidateCardFlags`), а таймаут
   «Фон» продлевается; если шторка открыта — обновляется статус (`hello()`).
-- При скрытии страницы (`visibilitychange` hidden, `pagehide`, `window.__ytuOnHidden()`) работает авто-фон (раздел «Авто-фон при скрытии страницы»).
+- При скрытии страницы (`visibilitychange` hidden, `pagehide`, `window.__ytuOnHidden()` из нативного `onPause()` до пауз WebView и повторно из `onStop()`) работает авто-фон (раздел «Авто-фон при скрытии страницы»); при возврате `onResume()` вызывает `window.__ytuOnShown()` как страховку к `visibilitychange` visible.
 - Прогрев: при входе на `/watch`, `/shorts/`, `/live/` один раз на `videoId` уходит `warm`.
 - Fullscreen: `fullscreenchange` / `webkitfullscreenchange`, а также классы `ytp-fullscreen` / `ytm-fullscreen`.
   В fullscreen шторка закрывается и тост скрывается; встроенные кнопки остаются в родной шапке/навигации
@@ -615,6 +649,35 @@ Fake-DOM smoke (`%TEMP%\opencode\ytu-smoke-embed.js`): **`passed: 40, failed: 0`
   2×2 плитки (Обход/Порт/Аккаунт/Фон — статусная, не кнопка), «Отложенные»/«Загрузки»,
   переключатель «Автозагрузка отложенных», «Проверить обновления», «Закрыть».
 
+### Живая проверка на эмуляторе (release web 1.2.4, Android 15 x86_64)
+
+Эмулятор `YtuPhone`, release-сборка flavor `web` (versionCode 8), `adb install -r`. После page load
+видео `aqz-KE-bpKQ` (Big Buck Bunny) запущено тапом (WebView `AudioTrack` event:started).
+
+- **Home → фон → возврат.** На играющем видео нажат Home: в логе `web: фон: aqz-KE-bpKQ с позиции
+  45030 мс`, `web: фон(авто): нативный плеер запущен с 45030 мс`; `MediaSession` — `PLAYING`,
+  позиция растёт (45030 → 60054 → 67066 мс), `AudioTrack` ExoPlayer UI=USAGE_MEDIA/CONTENT_TYPE_MOVIE.
+  Возврат в Activity: `web: фон: возврат в приложение (авто), позиция 67066 мс`,
+  `web: фон: страница продолжила, нативный плеер остановлен`, `MediaSession` — `NONE`, снова звучит
+  WebView `AAudio` (двойного звука нет). Страница после возврата `paused=false`, `muted=false`.
+- **Выключение экрана.** `input keyevent 26`: `web: фон: aqz-KE-bpKQ с позиции 56297 мс`,
+  `MediaSession` — `PLAYING` (65311 мс), затем пробуждение (`26` + `wm dismiss-keyguard`):
+  `возврат в приложение (авто), позиция 70667 мс`, `страница продолжила, нативный плеер остановлен`,
+  `MediaSession` — `NONE`, WebView `AAudio` снова `started`.
+- **Гонка audio focus (Chromium vs ExoPlayer).** В части прогонов WebView на скрытии перезапрашивает
+  и отпускает audio focus после старта ExoPlayer: в логе `YtuPlaybackService: фон: AUDIOFOCUS_LOSS
+  через 113 мс после старта — пробуем вернуть звук`, `фон: AUDIOFOCUS_LOSS от WebView — возвращаем
+  фокус и продолжаем`; `MediaSession` остаётся `PLAYING`, позиция растёт (20178 → 26111 мс).
+  Без этого восстановления ExoPlayer оставался `PAUSED` с позицией 0/около старта.
+- **Заранее поставленная пауза.** Fake-DOM: снимок старше `BG_PLAYING_GRACE_MS` (4 с) фон не
+  запускает; живой прогон с паузой через тап на эмуляторе не автоматизирован (см. fake-DOM тест
+  `124: deliberate pause older than grace does not start background`).
+- **FGS на Android 12.** На эмуляторе Android 15 `ForegroundServiceStartNotAllowedException` не
+  возникал (`WebTunnelService` specialUse FGS активен, исключение действует). На реальном Android 12
+  с активным туннелем ожидается то же; если система всё же запретит foreground, Media3 не падает,
+  `PlaybackService` пишет `player: foreground mediaPlayback запрещён системой — звук продолжается без FGS`.
+  Реальный телефон `10284333CF003242` оставался `unauthorized` (не трогался).
+
 Не проверено вживую на финальной сборке: `/shorts/<id>` и `/live/<id>`, подписки (аккаунт не
 авторизован), ширина ≥600px/ТВ (только fake DOM), нативные события `type:"download"` (не шлются),
 реальный телефон `10284333CF003242` (был `unauthorized`, не трогался).
@@ -627,8 +690,10 @@ Fake-DOM smoke (`%TEMP%\opencode\ytu-smoke-embed.js`): **`passed: 40, failed: 0`
 3. Видео: в плеере нет встроенных кнопок YtUnblock (ни «Фон», ни других) — только родные контролы YouTube.
 4. Авто-фон: при играющем видео выключить экран / Home / переключить приложение — в логе
    `web: фон: <id> с позиции ... мс` и `web: фон(авто): нативный плеер запущен с ... мс`, `MediaSession` переходит в `PLAYING`;
-   на паузе, при `currentTime === 0` и на ленте фон не запускается; повторное скрытие после возврата снова срабатывает.
-   На устройстве проверить, что `onStop()` вызывает `window.__ytuOnHidden()` и что `background` уходит с `auto:true` и `positionMs`.
+   на паузе дольше ~4 с, при `currentTime === 0` и на ленте фон не запускается (свежий снимок «играло» до 4 с
+   допускает запуск, даже если YouTube успел сам поставить видео на паузу); повторное скрытие после возврата снова срабатывает.
+   На устройстве проверить, что `onPause()` (до пауз WebView) и `onStop()` вызывают `window.__ytuOnHidden()`, что `background`
+   уходит с `auto:true` и `positionMs`, а `MediaSession` в итоге `PLAYING` (в логе нет паузы после `AUDIOFOCUS_LOSS`).
 5. Возврат из фона: `web: фон: возврат в приложение (авто), позиция ... мс` и `web: фон: страница продолжила, нативный плеер остановлен`,
    `MediaSession` — `NONE`; `window.__ytuResumeFromBackground(positionMs, play)` снимает mute, ставит позицию и запускает видео
    (если `play !== false`); `stop` из JS не вызывается.
@@ -710,9 +775,11 @@ Fake-DOM smoke (`%TEMP%\opencode\ytu-smoke-embed.js`): **`passed: 40, failed: 0`
   уйдёт `inject:background: таймаут`). При возврате в foreground `playerState` синхронизирует состояние, а таймаут продлевается.
 - Авто-фон вызывается и из `pagehide`, который в Chromium приходит не только при уходе в фон, но и при перезагрузке/уходе со страницы с играющим видео.
   Если нативная сторона не должна запускать фон в таком случае, различать `onStop()` и `pagehide` нужно на нативном слое (или убрать `pagehide` из триггеров).
-- `visibilitychange` при выключении экрана в WebView не гарантирован — поэтому нативный `onStop()` обязан вызывать `window.__ytuOnHidden()`; без этого
-  авто-фон может не сработать. Обратный сценарий: если `onStop()` вызывается при каждом сворачивании, латч `hiddenBgSent` защищает от повторной команды
-  в одном скрытии.
+- `visibilitychange` при выключении экрана в WebView не гарантирован — поэтому нативный `onPause()` (до пауз WebView) и `onStop()` вызывают `window.__ytuOnHidden()`; без этого
+  авто-фон может не сработать. Латч `hiddenBgSent` защищает от повторной команды в одном скрытии.
+- `webView.onPause()` вызывается с задержкой `WEB_PAUSE_DELAY_MS` (350 мс) после `onPause()`, чтобы не заморозить JS до отправки
+  авто-фона; `onResume()` отменяет отложенную паузу или вызывает `webView.onResume()`. Chromium в том же процессе может кратко
+  перезапросить audio focus на скрытии — `PlaybackService` возвращает фокус и продолжает воспроизведение (см. «Авто-фон при скрытии страницы»).
 - При ошибке моста в авто-фоне (`ok:false`) команда не повторяется до возврата в foreground (латч скрытия), в UI ничего не показывается — только
   `log("warn", "inject:auto-bg: ...")`.
 - `__ytuResumeFromBackground` сбрасывает `state.player = null`, поэтому плитка `Фон` в шторке показывает «Выключен» до следующего события

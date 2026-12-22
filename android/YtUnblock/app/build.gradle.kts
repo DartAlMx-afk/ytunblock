@@ -6,8 +6,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val appVersionName = "1.2.3"
-val appVersionCode = 7
+val appVersionName = "1.2.4"
+val appVersionCode = 8
 
 // Секреты подписи не хранятся в репозитории: local.properties (в .gitignore)
 // или переменные окружения RELEASE_STORE_FILE / RELEASE_STORE_PASSWORD / ...
@@ -69,10 +69,10 @@ android {
             dimension = "abi"
             ndk {
                 abiFilters.clear()
-                // arm64 для телефонов/ТВ-приставок и x86_64 для эмулятора и
-                // x86-боксов: libciadpi.so и libhev-socks5-tunnel.so есть для
-                // обоих ABI, youtubedl-android несёт libpython для x86_64.
-                abiFilters += listOf("arm64-v8a", "x86_64")
+                // arm64 для телефонов/ТВ-приставок, armeabi-v7a для 32-битных
+                // Android TV и x86_64 для эмулятора: libciadpi.so и
+                // libhev-socks5-tunnel.so есть для всех трёх ABI.
+                abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
             }
             buildConfigField("boolean", "WEB_SHELL", "true")
             buildConfigField("String", "UPDATE_URL", "\"$webUpdateUrl\"")

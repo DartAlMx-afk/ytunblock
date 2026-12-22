@@ -40,9 +40,24 @@ object WebPlayback {
     @Volatile
     private var reportedError: String? = null
 
+    /**
+     * Приложение (WebView-оболочка) ушло в фон: экран погас / Home. Нужно
+     * PlaybackService, чтобы отличить AUDIOFOCUS_LOSS от собственного WebView
+     * (Chromium в том же процессе на скрытии страницы на мгновение
+     * перезапрашивает audio focus и отбирает его у ExoPlayer).
+     */
+    @Volatile
+    private var appInBackground = false
+
     fun setPageControl(control: PageControl?) {
         pageControl = control?.let { WeakReference(it) }
     }
+
+    fun setAppInBackground(value: Boolean) {
+        appInBackground = value
+    }
+
+    fun isAppInBackground(): Boolean = appInBackground
 
     /**
      * Запускает фоновое воспроизведение видео по его id.

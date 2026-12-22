@@ -70,6 +70,12 @@
   var WARM_LIMIT = 64;
   var BG_TIMEOUT = 20000;
   var BG_TIMEOUT_RESOLVING = 30000;
+  // How long a snapshot of «video was really playing» stays valid after the
+  // last play/timeupdate/tick. YouTube pauses the video itself on
+  // visibilitychange before our handler runs, so a just-paused video (snapshot
+  // younger than this) still counts as playing; a deliberate pause older than
+  // this does not start background playback.
+  var BG_PLAYING_GRACE_MS = 4000;
   var DOWNLOAD_POLL_MS = 1500;
   var DOWNLOAD_POLL_MAX_MS = 15000;
   var DOWNLOAD_STALE_MS = 300000;
@@ -103,6 +109,10 @@
     bgVideoId: '',
     bgTimer: 0,
     hiddenBgSent: false,
+    // Last snapshot of a video that was really playing while the page was
+    // visible: {videoId, title, channel, positionMs, at}. Never updated while
+    // paused or hidden, so it does not resurrect a user pause.
+    lastPlaying: null,
     autoDownloadDeferred: true,
     autoDownloadKnown: false,
     focusStyle: null,
@@ -3882,6 +3892,7 @@
     state.bgPending = false;
     state.bgVideoId = '';
     state.hiddenBgSent = false;
+    state.lastPlaying = null;
     state.player = null;
     updatePlayerUi();
   }
@@ -3909,16 +3920,68 @@
     return null;
   }
 
+  function findAnyVideo() {
+    try {
+      return document.querySelector('video');
+    } catch (ignored) {
+      return null;
+    }
+  }
+
+  // Remembers that a video is really playing right now (foreground only).
+  // Called from the 700 ms tick and from media events (play/playing/timeupdate)
+  // so the snapshot stays fresh even if the ticker is throttled; hidden or
+  // paused states never update it.
+  function rememberPlaying() {
+    if (!state.started || document.hidden) {
+      return;
+    }
+    var ctx = state.ctx || getContext();
+    if (!ctx || !ctx.videoId) {
+      return;
+    }
+    var video = findPlayingVideo();
+    if (!video) {
+      return;
+    }
+    var now = nowMs();
+    var prev = state.lastPlaying;
+    var same = !!(prev && prev.videoId === ctx.videoId);
+    var title = same ? (prev.title || '') : '';
+    var channel = same ? (prev.channel || '') : '';
+    if (!title) {
+      title = pageTitle();
+    }
+    // Channel is optional metadata: look it up only for a new video, then
+    // reuse it (the DOM is already in the watch layout by the time of play).
+    if (!same) {
+      channel = pageChannel();
+    }
+    state.lastPlaying = {
+      videoId: ctx.videoId,
+      title: title || '',
+      channel: channel || '',
+      positionMs: Math.max(0, Math.round((Number(video.currentTime) || 0) * 1000)),
+      at: now
+    };
+  }
+
+  function onMediaActivity(event) {
+    var target = event && event.target;
+    if (!target || String(target.tagName || '').toUpperCase() !== 'VIDEO') {
+      return;
+    }
+    safe(rememberPlaying);
+  }
+
   // Auto «Фон» when the page is hidden (screen off, Home, app switch, or
-  // native onStop -> window.__ytuOnHidden). Idempotent within one hiding.
+  // native onPause/onStop -> window.__ytuOnHidden). Idempotent within one
+  // hiding.
   function maybeAutoBackground() {
     if (!state.started || state.hiddenBgSent) {
       return false;
     }
     var ctx = state.ctx;
-    if (!ctx || !ctx.videoId) {
-      return false;
-    }
     var path = String(window.location.pathname || '');
     var videoPage = path === '/watch' || path === '/watch/' ||
       /^\/shorts\//.test(path) || /^\/live\//.test(path);
@@ -3926,16 +3989,25 @@
       return false;
     }
     // Refresh from the live URL: a stale context or /embed must not trigger.
+    // Even if state.ctx was not updated yet (YouTube re-rendered the DOM or
+    // SPA navigation raced the ticker), the URL is the source of truth.
     var fresh = getContext();
     if (!fresh.videoId) {
       return false;
     }
-    if (fresh.videoId !== ctx.videoId) {
+    if (!ctx || fresh.videoId !== ctx.videoId) {
       state.ctx = fresh;
       ctx = fresh;
     }
     var video = findPlayingVideo();
-    if (!video) {
+    var last = state.lastPlaying;
+    var now = nowMs();
+    var lastForVideo = (last && last.videoId === ctx.videoId) ? last : null;
+    var recent = !!(lastForVideo && lastForVideo.at > 0 &&
+      now >= lastForVideo.at && now - lastForVideo.at <= BG_PLAYING_GRACE_MS);
+    // Either the video is still playing, or YouTube itself paused it on
+    // visibilitychange just a moment ago (snapshot younger than the grace).
+    if (!video && !recent) {
       return false;
     }
     // Manual or auto launch is already in flight.
@@ -3949,11 +4021,41 @@
       return false;
     }
 
+    var title = pageTitle() || '';
+    var channel = pageChannel() || '';
+    if (lastForVideo) {
+      if (!title || /^YouTube$/i.test(title)) {
+        title = lastForVideo.title || title;
+      }
+      if (!channel) {
+        channel = lastForVideo.channel || '';
+      }
+    }
+    // Keep the context complete for later triggers even if the DOM changed.
+    try {
+      ctx.title = title;
+      ctx.channel = channel;
+      state.ctx = ctx;
+    } catch (ignoredCtx) {
+      // Context is advisory metadata here.
+    }
+    var positionMs = 0;
+    var currentVideo = video || findAnyVideo();
+    if (currentVideo) {
+      positionMs = Math.max(
+        0,
+        Math.round((Number(currentVideo.currentTime) || 0) * 1000)
+      );
+    }
+    if (positionMs <= 0 && lastForVideo) {
+      positionMs = Math.max(0, Number(lastForVideo.positionMs) || 0);
+    }
+
     var payload = {
       videoId: ctx.videoId,
-      title: pageTitle(),
-      channel: pageChannel(),
-      positionMs: Math.max(0, Math.round((Number(video.currentTime) || 0) * 1000)),
+      title: title || (lastForVideo ? lastForVideo.title : '') || '',
+      channel: channel || '',
+      positionMs: positionMs,
       auto: true
     };
 
@@ -4729,6 +4831,9 @@
       return;
     }
     onUrlChanged(false);
+    // Snapshot of what is really playing right now (for auto-background if
+    // YouTube pauses the video on visibilitychange before our handler runs).
+    safe(rememberPlaying);
     if (isCompact() !== state.compact || isWide() !== state.wide) {
       applyLayout();
     }
@@ -4756,6 +4861,11 @@
     document.addEventListener('fullscreenchange', onFullscreenChange, false);
     document.addEventListener('webkitfullscreenchange', onFullscreenChange, false);
     document.addEventListener('visibilitychange', onVisibility, false);
+    // Media events do not bubble, but capture listeners on document still see
+    // them; this keeps lastPlaying fresh between 700 ms ticks.
+    document.addEventListener('play', onMediaActivity, true);
+    document.addEventListener('playing', onMediaActivity, true);
+    document.addEventListener('timeupdate', onMediaActivity, true);
     document.addEventListener('yt-navigate-finish', onNavSignal, true);
     document.addEventListener('yt-navigate-start', function () {
       safe(closePanel);
@@ -4818,14 +4928,42 @@
     closePanel();
     return true;
   };
-  // Native onStop() insurance: some devices do not deliver visibilitychange
-  // while the screen is off. Idempotent within one hiding.
+  // Native onPause()/onStop() insurance: some devices do not deliver
+  // visibilitychange while the screen is off. Idempotent within one hiding.
   window.__ytuOnHidden = function () {
     var sent = false;
     safe(function () {
       sent = maybeAutoBackground();
     });
     return !!sent;
+  };
+  // Native onResume() insurance: if the WebView did not deliver
+  // visibilitychange visible, restart the ticker and drop the hiding latch.
+  window.__ytuOnShown = function () {
+    if (!state.started) {
+      return false;
+    }
+    var tries = 0;
+    function attempt() {
+      if (!state.started || document.hidden) {
+        // WebView may update document.hidden a moment after onResume(); retry
+        // briefly so the ticker restarts even if visibilitychange was lost.
+        if (document.hidden && tries < 10) {
+          tries++;
+          window.setTimeout(attempt, 300);
+        }
+        return;
+      }
+      if (!state.interval) {
+        safe(startTicker);
+      }
+      state.hiddenBgSent = false;
+      if (state.bgPending) {
+        armBgTimer(BG_TIMEOUT_RESOLVING);
+      }
+    }
+    safe(attempt);
+    return !document.hidden;
   };
   // Native -> page: return to the page video after the background player is
   // stopped. positionMs - position to seek to, play === false - do not play.
