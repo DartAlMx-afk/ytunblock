@@ -334,7 +334,7 @@ JNI-часть (`libciadpi.so`) завязана на имена классов 
 
 | Файл | Размер | SHA-256 |
 |---|---:|---|
-| `android\dist\YtUnblock-android-1.2.3-web.apk` | 72 098 013 байт (68,8 МиБ) | `F3BFAC28547A66BE346827CCD8D3F2322CBF43E7EE701AF8ED7122D66D6269DE` |
+| `android\dist\YtUnblock-android-1.2.3-web.apk` | 72 200 085 байт (68,9 МиБ) | `CA466208047F370AE49423D13A2ACF63718EF505EB02CC4208DB83A4D1B554DE` |
 
 ### История сборок
 

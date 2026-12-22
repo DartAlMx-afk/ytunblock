@@ -33,7 +33,7 @@ Android-релиз 1.2.3 (versionCode 7): доработка устойчиво�
 | Файл | Платформа | Размер | SHA-256 |
 |---|---|---:|---|
 | `YtUnblock-Setup.msi` | Windows 10/11 x64 (версия 1.2.2) | 478 203 637 байт (456,1 МБ) | `1D2F4B0737C010E47811F28CCA701D8307764E56CCC68BF11434CE95B64C7E19` |
-| `YtUnblock-android-1.2.3-web.apk` | Android 8.0+ / Android TV (arm64-v8a, x86_64), версия 1.2.3, versionCode 7 | `72 098 013 байт (68,8 МиБ)` | `F3BFAC28547A66BE346827CCD8D3F2322CBF43E7EE701AF8ED7122D66D6269DE` |
+| `YtUnblock-android-1.2.3-web.apk` | Android 8.0+ / Android TV (arm64-v8a, x86_64), версия 1.2.3, versionCode 7 | `72 200 085 байт (68,9 МиБ)` | `CA466208047F370AE49423D13A2ACF63718EF505EB02CC4208DB83A4D1B554DE` |
 | `SHA256SUMS.txt` | контрольные суммы ассетов | — | генерируется при публикации |
 
 ## Установка и обновление

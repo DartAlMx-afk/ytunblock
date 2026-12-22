@@ -86,6 +86,11 @@ android {
                 storePassword = secret("RELEASE_STORE_PASSWORD")
                 keyAlias = secret("RELEASE_KEY_ALIAS")
                 keyPassword = secret("RELEASE_KEY_PASSWORD")
+                // V-Appstore/старые установщики проверяют JAR-подпись v1,
+                // современные Android — v2/v3. Подписываем всеми тремя.
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
             }
         }
     }

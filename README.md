@@ -448,7 +448,7 @@ android/                         Android-версия 1.2.3 (web-оболочк�
 | Ассет релиза | Размер | SHA-256 | Откуда берётся |
 |---|---:|---|---|
 | `YtUnblock-Setup.msi` (Windows 1.2.2) | 456,1 МБ (478 203 637 байт) | `1D2F4B0737C010E47811F28CCA701D8307764E56CCC68BF11434CE95B64C7E19` | `installer\build.ps1` → `installer\dist\YtUnblock-Setup.msi` |
-| `YtUnblock-android-1.2.3-web.apk` (Android 1.2.3, versionCode 7) | `72 098 013 байт (68,8 МиБ)` | `F3BFAC28547A66BE346827CCD8D3F2322CBF43E7EE701AF8ED7122D66D6269DE` | `android\YtUnblock\gradlew.bat :app:assembleWebRelease` → `android\dist\` |
+| `YtUnblock-android-1.2.3-web.apk` (Android 1.2.3, versionCode 7) | `72 200 085 байт (68,9 МиБ)` | `CA466208047F370AE49423D13A2ACF63718EF505EB02CC4208DB83A4D1B554DE` | `android\YtUnblock\gradlew.bat :app:assembleWebRelease` → `android\dist\` |
 | `SHA256SUMS.txt` | — | — | генерируется `scripts\publish-github.ps1` |
 
 Публикация (после входа в GitHub CLI командой `gh auth login`):
