@@ -62,6 +62,7 @@ param(
     [ValidateSet('public', 'private', 'internal')]
     [string]$Visibility = 'public',
     [string]$Tag = 'v1.2.1',
+    [string]$WindowsVersion = '',
     [string]$NotesFile = '',
     [switch]$AllowPrivateIp,
     [switch]$CheckOnly
@@ -80,6 +81,12 @@ if ($Tag -notmatch '^v?\d+\.\d+\.\d+$') {
     exit 1
 }
 $version = $Tag -replace '^v', ''
+$windowsVersion = if ([string]::IsNullOrWhiteSpace($WindowsVersion)) { $version } else { $WindowsVersion.Trim().TrimStart('v') }
+if ($windowsVersion -notmatch '^\d+\.\d+\.\d+$') {
+    Write-Host ''
+    Write-Host "Некорректная версия Windows '$WindowsVersion': ожидается <major>.<minor>.<patch>." -ForegroundColor Yellow
+    exit 1
+}
 
 if ([string]::IsNullOrWhiteSpace($NotesFile)) {
     $NotesFile = Join-Path $Root "docs\RELEASE_$version.md"
@@ -92,7 +99,11 @@ $WindowsFeed = Join-Path $Root 'installer\dist\update-windows.json'
 $VersionCodesFile = Join-Path $Root 'android\server\version-codes.json'
 $AndroidNotesFile = Join-Path $Root 'android\server\notes.json'
 $Apk = Join-Path $Root "android\dist\YtUnblock-android-$version-web.apk"
-$Title = "YtUnblock $version"
+$Title = if ($windowsVersion -ne $version) {
+    "YtUnblock Android $version + Windows $windowsVersion"
+} else {
+    "YtUnblock $version"
+}
 
 function Stop-WithMessage([string]$Message, [int]$ExitCode = 1) {
     Write-Host ''
@@ -282,8 +293,8 @@ try {
     if ([string]::IsNullOrWhiteSpace($msiVersion)) {
         Stop-WithMessage 'В MSI не найдено свойство ProductVersion.'
     }
-    if ($msiVersion -ne $version) {
-        Stop-WithMessage ("Версия MSI ({0}) не совпадает с тегом {1} (версия {2}). Пересоберите MSI с -Version {2}." -f $msiVersion, $Tag, $version)
+    if ($msiVersion -ne $windowsVersion) {
+        Stop-WithMessage ("Версия MSI ({0}) не совпадает с версией Windows {1} (тег {2}). Пересоберите MSI с -Version {3}." -f $msiVersion, $windowsVersion, $Tag, $windowsVersion)
     }
     Write-Host ("  MSI ProductVersion: {0}; ProductCode: {1}" -f $msiVersion, $msiProductCode)
 
@@ -393,8 +404,8 @@ try {
     $winFeedSha = ([string]$windowsFeedJson.sha256).Trim().ToLowerInvariant()
     $winFeedNotes = [string]$windowsFeedJson.notes
     $winFeedSizeRaw = $windowsFeedJson.size
-    if ($winFeedVersion -ne $version) {
-        Stop-WithMessage ("update-windows.json: versionName '{0}' не совпадает с тегом {1}. Пересоберите MSI: installer\build.ps1 -Version {2}." -f $winFeedVersion, $Tag, $version)
+    if ($winFeedVersion -ne $windowsVersion) {
+        Stop-WithMessage ("update-windows.json: versionName '{0}' не совпадает с версией Windows {1} (тег {2}). Пересоберите MSI: installer\build.ps1 -Version {3}." -f $winFeedVersion, $windowsVersion, $Tag, $windowsVersion)
     }
     if ($winFeedMsiUrl -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*\.msi$') {
         Stop-WithMessage ("update-windows.json: msiUrl '{0}' должен быть относительным именем файла вида 'YtUnblock-Setup.msi' (без http(s)://, приватных IP, ведущего слэша и каталогов)." -f $winFeedMsiUrl)

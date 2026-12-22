@@ -6,8 +6,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val appVersionName = "1.2.2"
-val appVersionCode = 6
+val appVersionName = "1.2.3"
+val appVersionCode = 7
 
 // Секреты подписи не хранятся в репозитории: local.properties (в .gitignore)
 // или переменные окружения RELEASE_STORE_FILE / RELEASE_STORE_PASSWORD / ...

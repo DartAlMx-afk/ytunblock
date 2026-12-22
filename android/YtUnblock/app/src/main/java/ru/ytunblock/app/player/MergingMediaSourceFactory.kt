@@ -121,14 +121,21 @@ class MergingMediaSourceFactory(context: Context) : MediaSource.Factory {
         private const val AUDIO_PREFIX = "ytAudio|"
 
         /**
-         * Клиент для медиапотоков: тот же DoH/SOCKS, connect/read/write из
-         * [AppHttp.client] (read 15 с — ExoPlayer читает данные постоянно), но
-         * без общего callTimeout. Пул соединений общий с [AppHttp.client];
-         * сам [AppHttp.client] не меняется.
+         * Клиент для медиапотоков: тот же DoH/SOCKS, но без общего
+         * callTimeout и с увеличенными read/write-таймаутами 30 с (у
+         * [AppHttp.client] read/write 15 с и callTimeout 30 с — они годятся
+         * для коротких API-запросов, но не для длинного потока). Пул
+         * соединений общий с [AppHttp.client]; сам [AppHttp.client] не меняется.
          */
         private val mediaHttp: OkHttpClient by lazy {
+            // Для медиа нет общего callTimeout, а чтение/запись длиннее, чем
+            // у обычных API-запросов: 15-секундный таймаут на живом потоке
+            // мог давать ложные обрывы и буферизацию.
             AppHttp.client.newBuilder()
                 .callTimeout(0, TimeUnit.MILLISECONDS)
+                .readTimeout(30, TimeUnit.SECONDS)
+                .writeTimeout(30, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(true)
                 .connectionPool(AppHttp.client.connectionPool)
                 .build()
         }

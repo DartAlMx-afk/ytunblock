@@ -1,7 +1,7 @@
 # Web injection protocol (Android WebView)
 
 Файл: `app/src/main/assets/web/inject.js`.
-Назначение: встроить кнопки YtUnblock в родной интерфейс `m.youtube.com` (шапка, нижняя навигация, панель плеера, превью видео в лентах) и связать их с нативным мостом. Отдельной плавающей капсулы нет; на превью карточек выводятся компактные кнопки «Отложить»/«Скачать» поверх миниатюры (см. раздел 4). Скрипт не является частью YouTube: при отсутствии моста или на чужом хосте он молча выходит.
+Назначение: встроить кнопки YtUnblock в родной интерфейс `m.youtube.com` (шапка, нижняя навигация, превью видео в лентах) и связать их с нативным мостом. Отдельной плавающей капсулы нет; на превью карточек выводятся компактные кнопки «Отложить»/«Скачать» поверх миниатюры (см. раздел 4). Скрипт не является частью YouTube: при отсутствии моста или на чужом хосте он молча выходит.
 
 ## 1. Загрузка и guard
 
@@ -36,12 +36,15 @@ window.YtuNativeEvent(json: string)                                // вызов
 
 | action | Когда | payload |
 |---|---|---|
-| `background` | кнопка «Фон» в панели управления плеером (`#ytu-bg`); авто-фон при скрытии страницы | вручную `{videoId,title,channel}`; автоматически `{videoId,title,channel,positionMs,auto:true}` |
+| `background` | только авто-фон при скрытии страницы | `{videoId,title,channel,positionMs,auto:true}` |
 | `warm` | один раз на `videoId` при входе на `/watch`, `/shorts/`, `/live/` | `{videoId}` |
-| `defer` | «Отложить» в контекстном блоке шторки на странице видео; кнопка-закладка на превью любой карточки в ленте/поиске/канале/рекомендациях/шортсах | `{videoId,title,channel,url}` (`url` — `https://www.youtube.com/watch?v=<id>`; на watch-странице из шторки — `{videoId,title,channel}` без `url`, нативный слой сам строит watch-URL) |
-| `download` | «Скачать» в контекстном блоке шторки и кнопка-стрелка на превью карточки | те же поля, что у `defer` |
+| `defer` | «Отложить» в контекстном блоке шторки на странице видео; кнопка-закладка на превью любой карточки. Нативный слой добавляет видео в «Отложенные» и при включённой автозагрузке (по умолчанию) сразу ставит его в `DownloadService`; ответ `{"ok":true,"autoDownload":true|false}`; если новая загрузка не ставилась, но видео уже было в `QUEUED/RUNNING/DONE`, добавляется `"downloadState":"active"|"done"` | `{videoId,title,channel,url}` (`url` — `https://www.youtube.com/watch?v=<id>`; на watch-странице из шторки — `{videoId,title,channel}` без `url`, нативный слой сам строит watch-URL) |
+| `download` | «Скачать» в контекстном блоке шторки и кнопка-стрелка на превью карточки. Нативный слой не создаёт дубль: если видео уже `QUEUED/RUNNING/DONE`, возвращает `{"ok":true,"state":"active"|"done"}`; новая постановка — `{"ok":true,"state":"queued"}`; `ERROR/CANCELED` можно повторить | те же поля, что у `defer` |
+| `downloadState` | опрос реального статуса скачивания (шторка и карточки), после входа на видео/возврата в приложение | `{videoId}` → `{"ok":true,"state":"none"|"queued"|"running"|"done"|"error"|"canceled","progress":0..100,"error":string|null}` |
+| `getAutoDownloadDeferred` | при открытии шторки | `{}` → `{"ok":true,"value":true|false}` (по умолчанию `true`) |
+| `setAutoDownloadDeferred` | переключатель «Автозагрузка отложенных» в шторке | `{value:true|false}` → `{"ok":true,"value":...}`; сохраняется в `WebPrefs` |
 | `isDeferred` | при входе на видео, при открытии шторки, после возврата в приложение; для карточек — лениво через `IntersectionObserver`, когда превью появляется на экране | `{videoId}` |
-| `isDownloaded` | то же + троттлинг-опрос, пока шторка открыта и идёт скачивание; для карточек — опрос активных скачиваний с backoff 1.5→15 с (до 5 минут); `true` только при статусе `DONE` | `{videoId}` |
+| `isDownloaded` | то же; `true` только при статусе `DONE` (запасной вариант, если `downloadState` недоступен) | `{videoId}` |
 | `openDeferred` | кнопка «Отложенные» в нижней навигации (`#ytu-nav-deferred`) и большая кнопка в шторке (`#ytu-open-deferred`) | `{}` |
 | `openDownloads` | кнопка «Загрузки» в нижней навигации (`#ytu-nav-downloads`) и большая кнопка в шторке (`#ytu-open-downloads`) | `{}` |
 | `checkUpdate` | текстовая кнопка «Проверить обновления» в шторке (`#ytu-check-update`) | `{}` |
@@ -57,23 +60,20 @@ window.YtuNativeEvent(json: string)                                // вызов
 
 `checkUpdate`: страница вызывает `YtuNative.pageAction('checkUpdate', '{}')` и **всегда закрывает шторку**. Если нативный слой ещё не знает действие (`{"ok":false,"error":"unknown action"}`) или вернул ошибку, в лог уходит `warn` `inject:checkUpdate: ...`, тост не показывается. Нативный обработчик `checkUpdate` добавляется отдельной задачей.
 
-### Поток «Фон»
+### Поток «Фон» (только автоматический)
 
-`background` — это только команда: `{"ok":true}` значит «принято», а не «играет». После `ok` страница
-показывает нейтральный тост `Готовим поток…` (3 с) и ждёт событие плеера:
+`background` отправляет только авто-фон (раздел «Авто-фон при скрытии страницы»).
+Команда `{"ok":true}` значит «принято», а не «играет»; после неё страница ждёт событие плеера:
 
 | `state` | Поведение страницы |
 |---|---|
-| `resolving` | тост не меняется; кнопка «Фон» показывает `…` (иконка скрыта), повторный тап по тому же `videoId` игнорируется |
-| `ready` | тост `Играет в фоне`, кнопка подсвечивается красным фоном, защита от двойного тапа снимается |
-| `error` | тост `Фон: <error>` (5 с), кнопка возвращается в обычный вид; нативная сторона сама возвращает видео на странице |
+| `resolving` | продлевает страховочный таймер до 30 с |
+| `ready` | тост «Играет в фоне» (если страница ещё видима), ожидание снимается |
+| `error` | тост «Фон: <error>» (5 с), ожидание снимается; нативная сторона сама возвращает видео на странице |
 
 Таймаут страховки: 20 с от команды (30 с после `resolving`), затем `Фон: не удалось запустить`.
-Если `videoId` не определён — тост `Не удалось определить видео` и `log("warn", ...)`.
-Ошибка моста (`{"ok":false,"error":...}`) показывается как `Фон: <error>`, а не как «Играет в фоне».
-
-Кнопка «Фон» (`#ytu-bg`) живёт в плеере (см. раздел 4): на мобильном плеере `m.youtube.com` она закреплена внутри `#player-container-id` справа от кнопки полноэкранного режима, ручной запуск идёт оттуда.
-Payload ручной кнопки — `{videoId,title,channel}` без `auto` и `positionMs`.
+Плитка `Фон` в шторке (не кнопка) показывает состояние нативного плеера:
+`Играет` / `Пауза` / `Готовим…` / `Ошибка` / `Выключен`.
 
 `warm` вызывается один раз на `videoId` (карта на 64 id) после определения контекста; повторные события
 навигации для того же id запрос не повторяют. Поле `quality` не передаётся: нативный слой берёт
@@ -82,7 +82,7 @@ Payload ручной кнопки — `{videoId,title,channel}` без `auto` и
 ### Авто-фон при скрытии страницы
 
 Чтобы звук не прерывался при выключении экрана, Home и переключении приложения, страница сама
-инициирует тот же `background`, что и кнопка «Фон», но только если на странице прямо сейчас играет видео.
+инициирует `background`, но только если на странице прямо сейчас играет видео.
 Решение принимает `maybeAutoBackground()`; все триггеры идемпотентны в пределах одного скрытия.
 
 - Триггеры: `visibilitychange` при `document.hidden === true`; `pagehide`; глобальная синхронная
@@ -94,22 +94,21 @@ Payload ручной кнопки — `{videoId,title,channel}` без `auto` и
     без редиректа игнорируются; контекст сверяется с текущим URL (при расхождении берётся свежий);
   - найден `<video>` (перебор `document.querySelectorAll('video')`) с `!paused && !ended && currentTime > 0`;
     если видео нет, оно на паузе или `currentTime === 0` — ничего не происходит;
-  - не активен `state.bgPending` (ручной или авто-запуск уже идёт);
+  - не активен `state.bgPending` (авто-запуск уже идёт);
   - `state.player` не сообщает уже играющий (`playing`) или `resolving` фоновый плеер с тем же `videoId`;
   - в этом скрытии авто-фон ещё не отправлялся (`state.hiddenBgSent === false`).
 - Payload: `{videoId, title, channel, positionMs: Math.round(currentTime * 1000), auto: true}`.
-  Ручная кнопка «Фон» шлёт `{videoId, title, channel}` без `auto` и `positionMs`.
 - Латч `state.hiddenBgSent` ставится до синхронного вызова моста. Повторные триггеры в том же
   скрытии (`visibilitychange` + `pagehide` + `__ytuOnHidden`) возвращают `false` и второй `background`
   не шлют. Латч сбрасывается при возврате в foreground (`visibilitychange` с `hidden === false`)
   и в `__ytuResumeFromBackground`; при ошибке моста в том же скрытии повтора нет.
-- Ответ `ok` обрабатывается как ручной поток: `bgPending = true`, `bgVideoId`, таймер 20 с,
+- Ответ `ok` обрабатывается единообразно: `bgPending = true`, `bgVideoId`, таймер 20 с,
   ожидание событий плеера `resolving`/`ready`/`error`; тост «Готовим поток…» показывается только
   если страница ещё видима (`!document.hidden`). Ошибка моста (`ok:false`) приходит без тоста —
   только `log("warn", "inject:auto-bg: ...")`.
-- Нативный слой сам ставит страницу на паузу и mute (как для ручной кнопки); страница только
+- Нативный слой сам ставит страницу на паузу и mute; страница только
   инициирует команду и не мешает существующему ожиданию события.
-- Опрос `isDownloaded` (`pollDownloadState()` в `tick`) на авто-фон не влияет.
+- Опрос статуса скачивания (`pollDownloadState()`/`pollCardDownloads()` в `tick`) на авто-фон не влияет.
 
 Глобальные функции для нативного слоя:
 
@@ -122,22 +121,24 @@ Payload ручной кнопки — `{videoId,title,channel}` без `auto` и
 Эти функции, как и `window.__ytuInjected`, определяются только после прохождения guard (youtube.com и
 рабочий `YtuNative.pageAction`); при отсутствии моста скрипт молча выходит и глобалы не создаются.
 
-### Ответ `hello()` и `isDeferred` / `isDownloaded`
+### Ответ `hello()`, `isDeferred`, `isDownloaded`, `downloadState`
 
 Точная схема не зафиксирована, парсер принимает плоские и вложенные варианты:
 
 ```json
 {
   "ok": true,
-  "version": "1.0.0",
+  "version": "1.2.3",
   "tunnel": true,
   "httpPort": 1080,
-  "signedIn": true
+  "signedIn": true,
+  "autoDownloadDeferred": true
 }
 ```
 
 Это фактический ответ `WebBridge.hello()` (`tunnel` - обход запущен, `httpPort` - порт локального
-HTTP-прокси, `signedIn` - cookies аккаунта). Парсер также принимает вложенный вариант:
+HTTP-прокси, `signedIn` - cookies аккаунта, `autoDownloadDeferred` - автозагрузка отложенных).
+Парсер также принимает вложенный вариант:
 
 ```json
 {
@@ -153,7 +154,9 @@ HTTP-прокси, `signedIn` - cookies аккаунта). Парсер такж
 
 Флаги `isDeferred` / `isDownloaded` принимают `true/false`, `"true"/"false"`, `1/0`, `{value:...}`,
 `{deferred:...}`, `{downloaded:...}`, `{exists:...}`. Если ответ не распознан, состояние кнопок
-не меняется (остаётся нейтральным).
+не меняется (остаётся нейтральным). `downloadState` возвращает реальный статус последней загрузки
+видео (`none/queued/running/done/error/canceled`), прогресс `0..100` и текст ошибки: по нему UI
+останавливает «Скачивается…» при `done`/`error`/`canceled`, показывает проценты и ошибку.
 
 Необязательные счётчики для бейджей шторки (текущий `WebBridge.hello()` их не присылает — бейджи скрыты):
 `deferredCount` / `deferredTotal` / `deferredSize` / `deferredItems` (или `deferred` как массив/объект с `length`/`items`);
@@ -170,7 +173,7 @@ HTTP-прокси, `signedIn` - cookies аккаунта). Парсер такж
 
 Контракт также допускает `"type":"player"`. Парсер принимает оба варианта; событие с другим
 `type` игнорируется. `state` — `idle` / `resolving` / `ready` / `error`, `error` — текст или `null`.
-Состояние влияет на оформление: кнопка «Фон» подсвечивается, плитка `Фон` в шторке показывает
+Состояние влияет на оформление: плитка `Фон` в шторке показывает
 `Играет` / `Пауза` / `Готовим…` / `Ошибка` / `Выключен`. Поток «Фон» описан в разделе 2.
 `playerState` возвращает ту же схему и используется для начальной синхронизации.
 
@@ -178,10 +181,11 @@ HTTP-прокси, `signedIn` - cookies аккаунта). Парсер такж
 события скачивания: `{"type":"download","videoId":"...","state":"running"|"done"|"error"|"failed","progress":0.42|"42%"|42,"percent":42,"error":"..."}`
 (или массив таких объектов). `progress` в диапазоне `(0..1]` без `percent`/`progressPercent` считается долей и
 умножается на 100; `done/completed/ready/finished` → «Скачано»; `error/failed` → «Ошибка загрузки».
-События для другого `videoId` игнорируются. Пока родной слой не шлёт такие события, статус скачивания
-для текущего видео определяется локально: после успешного `download` кнопка показывает «Скачивается…»,
-пока шторка открыта — троттлинг-опрос `isDownloaded` раз в 1.5 с (не дольше 5 минут), плюс свежий
-`isDownloaded` при каждом открытии шторки и возврате в приложение.
+События для другого `videoId` игнорируются. Текущий статус скачивания берётся из `downloadState`
+(запасной вариант — `isDownloaded`): после успешного `download`/автозагрузки из `defer` кнопка
+показывает «Скачивается…»/«Скачивается NN%», троттлинг-опрос идёт с backoff 1.5→15 с (до 5 минут);
+`running/queued` обновляют прогресс, `done` → «Скачано», `error` → «Ошибка загрузки» с текстом,
+`canceled`/исчезновение записи снимают ожидание (кнопка возвращается в «Скачать»).
 
 ## 3. Определение контекста (приоритет - URL)
 
@@ -213,8 +217,7 @@ ID проверяется как `[A-Za-z0-9_-]{11}`. Если ID нет - эт�
 (debounce 800 мс после мутаций DOM), `yt-navigate-finish`/`popstate`/`hashchange` и сразу после сборки UI.
 Все встроенные кнопки — настоящие `<button type="button">` с `data-ytu-ui="1"`, `data-ytu-embed="1"`, `data-ytu="1"`,
 фокусируемые без `tabindex`, без дубликатов (один и тот же узел переставляется/переиспользуется, а не создаётся заново).
-`cleanupEmbedded()` при пересборке `#ytu-root` снимает встроенные кнопки, восстанавливает `position` fallback-контейнера
-и снимает нашу скрытость родных пунктов навигации.
+`cleanupEmbedded()` при пересборке `#ytu-root` снимает встроенные кнопки и снимает нашу скрытость родных пунктов навигации.
 
 #### Шестерёнка в верхней панели (`#ytu-gear`)
 
@@ -268,56 +271,12 @@ ID проверяется как `[A-Za-z0-9_-]{11}`. Если ID нет - эт�
   `#F1F1F1 !important` (правила в `#ytu-focus-style`). `title`/`aria-label` «Отложенные»/«Загрузки».
   Клик вызывает `openDeferred`/`openDownloads` (`{}`), как кнопки разделов в шторке.
 
-#### Кнопка «Фон» в плеере (`#ytu-bg`)
+#### Плеер
 
-- Показывается только на странице видео (`state.ctx.videoId` не пуст: `/watch`, `/shorts/`, `/live/` и т.п.).
-  На ленте/поиске/канале кнопка отсоединяется от DOM; при возврате на видео — встраивается снова.
-- Три режима (`state.ui.bgMode`), выбор по реальному DOM:
-  1. **`native`** — родная панель управления десктопного типа. Селекторы по порядку (в каждом берутся только видимые узлы,
-     до 8): `.html5-video-player .ytp-right-controls`, `.ytp-right-controls`, `.html5-video-player .ytp-chrome-controls`,
-     `.ytp-chrome-controls`, `.html5-video-player .ytp-chrome-bottom`, `.ytp-chrome-bottom`, `ytm-player .ytm-player-controls`,
-     `ytm-player .ytp-right-controls`, `ytm-player .ytp-chrome-bottom`, `.ytm-player-controls`, `.ytm-player-controls-right`,
-     `.ytm-player-right-controls`, `ytm-player-controls`, `.ytm-player .player-controls`, `.player-controls-right`.
-     Кандидаты скорируются (корневой плеер содержит `<video>` +4, видео не на паузе +2, ненулевая площадь +1 и вес площади);
-     кнопка добавляется последним ребёнком в контейнер контролов. Быстрый путь: если кнопка уже в native-контейнере,
-     контейнер присоединён, корневой плеер видим и содержит `<video>` — хост не перевыбирается.
-  2. **`overlay`** — реальный мобильный плеер `m.youtube.com` (см. раздел «Реальный DOM»). Хост — `#player-container-id`
-     (фиксированный контейнер с точным прямоугольником плеера, содержит `<video>`; берётся только видимый, с ненулевой
-     площадью ≥80×45). Кнопка добавляется последним ребёнком `#player-container-id`:
-     `position:absolute; z-index:25; right:80px; bottom:33px` — справа от кнопки полноэкранного режима
-     (`.player-controls-bottom-right`, 48×44, `right:24px; bottom:30px`), в одном ряду с таймером
-     (`.player-controls-bottom-left`) и дорожкой прогресса, поверх видео. Координаты пересчитываются на каждом проходе
-     `ensureEmbedded()` из прямоугольников контейнера и `.player-controls-bottom-right`
-     (`right = container.right − fullscreen.left + 8`, `bottom = container.bottom − fullscreen.bottom + (h_fullscreen − h_button)/2`,
-     высота кнопки 38px / 44px на широких экранах): при полноэкранном режиме `#player-container-id` растягивается на весь
-     экран (и сам становится `document.fullscreenElement`), кнопка автоматически переезжает в правый нижний угол
-     (`right:80px; bottom:97px` при 412×915). Если контролы ещё не отрисованы (нулевые прямоугольники) — дефолт 80/33px;
-     для мини-плеера (<220×120) — 8/8px. **Кнопка видна всегда**, в том числе когда контролы YouTube автоскрыты
-     (`ytp-hide-controls`/`ytp-autohide` и `visibility:hidden` у `.player-controls-content` её не скрывают) — именно этого
-     не хватало на реальном телефоне: раньше fallback выбирал `.html5-video-container` (высота 0) и кнопка уезжала за экран.
-  3. **`fallback`** — родные контролы не найдены и `#player-container-id` нет: кнопка **не** становится плавающей капсулой,
-     а вставляется внутрь контейнера плеера (`PLAYER_ROOT_SELECTOR`: `ytm-player, ytd-player, .html5-video-player,
-     #movie_player, #player, .player-container, #player-container-id, ytm-watch-player`; `.html5-video-container`
-     намеренно исключён; нулевые по высоте контейнеры пропускаются подъёмом к родителю), которому при необходимости
-     ставится `position:relative` (прежнее inline-значение запоминается и восстанавливается). Позиция:
-     `position:absolute; right:8px; bottom:46px; z-index:20; background:rgba(0,0,0,0.55);
-     border:1px solid rgba(255,255,255,0.2); border-radius:18px`. Видимость: скрывается (`display:none`), если у корня есть
-     класс `ytp-autohide` / `ytp-hide-controls` / `ytp-autohide-active` или вычисленная `opacity` у
-     `.ytp-chrome-bottom`/`.ytp-chrome-controls`/`.ytm-player-controls` равна 0; иначе показывается. Если родные
-     контролы/overlay-контейнер появились позже — кнопка переезжает туда, `position` корня восстанавливается.
-     Если не найден ни контрол-container, ни контейнер плеера (нет `<video>`/плеера) — кнопка отсоединяется.
-- В fullscreen кнопка остаётся внутри контролов/плеера/`#player-container-id` (шторка закрывается, тост скрывается).
-- Стиль (native-режим): `inline-flex; align-items:center; justify-content:center; gap:4px; height:38px; min-height:38px;
-  min-width:44px; padding:0 10px; margin:0 2px; background:transparent; color:#fff; border:0; border-radius:8px;
-  font: 600 12px/1 Roboto...`. В overlay- и fallback-режимах — тёмная полупрозрачная пилюля: `background:rgba(0,0,0,0.62)`
-  (overlay) / `rgba(0,0,0,0.55)` (fallback), `border:1px solid rgba(255,255,255,0.22)`, `border-radius:18px`,
-  `padding:0 12px 0 9px`, `gap:4px`, лёгкая тень. На ширине ≥600px высота 44px, `font-size:14px`, иконка 20px, padding
-  `0 14px 0 11px`. Содержимое: SVG-наушники 18px + подпись «Фон» (подпись видна всегда, в т.ч. на телефоне).
-- Состояния: обычное — прозрачный фон в native / тёмная пилюля в overlay/fallback, `title`/`aria-label` «Играть в фоне»;
-  ожидание (`bgPending` для текущего видео) — фон `rgba(62,166,255,0.34)` в native и `rgba(62,166,255,0.88)` в пилюле,
-  подпись `…` (15px), иконка скрыта, `aria-busy="true"`, `title` «Готовим поток…»; играет в фоне — фон
-  `rgba(255,0,0,0.30)` в native и `rgba(220,0,0,0.82)` в пилюле, `title` «Играет в фоне». Цвет текста/иконки всегда
-  `#ffffff`. Клик вызывает `requestBackground()` (payload `{videoId,title,channel}` без `auto`/`positionMs`).
+В плеере нет встроенных кнопок YtUnblock: остаются только родные контролы YouTube. Фон включается
+только автоматически при скрытии страницы (см. «Авто-фон при скрытии страницы»). В шторке — статусная
+плитка `Фон` (не кнопка, только показывает состояние нативного плеера) и переключатель
+«Автозагрузка отложенных» (`#ytu-auto-download`).
 
 #### Кнопки на превью видео (`[data-ytu-thumb-actions="1"]`)
 
@@ -325,8 +284,8 @@ ID проверяется как `[A-Za-z0-9_-]{11}`. Если ID нет - эт�
   миниатюры — контейнер `div[data-ytu-thumb-actions="1"][data-ytu-ui="1"][data-video-id][data-placement="tr|tl"]
   [data-size="normal|compact"]` с двумя настоящими `<button type="button">`: `.ytu-thumb-defer` (иконка bookmark-plus,
   `data-a="defer"`, `title`/`aria-label` «Отложить в Отложенные») и `.ytu-thumb-download` (иконка download,
-  `data-a="download"`, «Скачать видео»). У контейнера нет `data-ytu-embed`, чтобы не смешивать его с 4 встроенными узлами
-  (`#ytu-gear`, `#ytu-nav-deferred`, `#ytu-nav-downloads`, `#ytu-bg`).
+  `data-a="download"`, «Скачать видео»). У контейнера нет `data-ytu-embed`, чтобы не смешивать его с 3 встроенными узлами
+  (`#ytu-gear`, `#ytu-nav-deferred`, `#ytu-nav-downloads`).
 - Расположение: `position:absolute; top:8px; right:8px; display:flex; align-items:center; gap:6px; z-index:4;
   pointer-events:auto` (обычные карточки: `YTM-RICH-ITEM-RENDERER > YT-LOCKUP-VIEW-MODEL > .ytLockupViewModelHost`,
   `YTM-VIDEO-WITH-CONTEXT-RENDERER > YTM-MEDIA-ITEM > ytm-thumbnail-cover.video-thumbnail-container-large`).
@@ -344,21 +303,27 @@ ID проверяется как `[A-Za-z0-9_-]{11}`. Если ID нет - эт�
 - Клик: `bindTap` делает `preventDefault()` + `stopPropagation()` (+ `stopImmediatePropagation`), гасит
   `pointerdown`/`mousedown`/`touchstart` — видео не открывается, ссылка-миниатюра не срабатывает. Обработчики:
   - «Отложить»: если `isDeferred` уже `true` — тост «Уже в отложенных», без вызова моста; иначе
-    `YtuNative.pageAction('defer', {videoId,title,channel,url})`; успех — `flags.deferred=true`, тост «Добавлено в
-    отложенные», кнопка: залитая закладка (`BOOKMARK_PATH`), фон `rgba(31,122,74,0.94)`, рамка `rgba(126,226,168,0.9)`,
-    `aria-label`/`title` «Уже в отложенных», `aria-pressed="true"`. При ошибке моста — повторная проверка `isDeferred`;
-    если и она `false` — тост «Не удалось: …».
+    `YtuNative.pageAction('defer', {videoId,title,channel,url})`; успех — `flags.deferred=true`, кнопка: залитая
+    закладка (`BOOKMARK_PATH`), фон `rgba(31,122,74,0.94)`, рамка `rgba(126,226,168,0.9)`, `aria-label`/`title`
+    «Уже в отложенных», `aria-pressed="true"`. Если ответ `autoDownload:true` — тост «Отложено, скачивание начато»
+    и карточка сразу переходит в «Скачивается…» (опрос `downloadState`); иначе тост «Добавлено в отложенные» (если
+    пришёл `downloadState:"active"|"done"` — подсветка скачивания/галочка обновляется сразу). При ошибке моста —
+    повторная проверка `isDeferred`; если и она `false` — тост «Не удалось: …».
   - «Скачать»: если `isDownloaded` уже `true` — «Уже скачано»; если локально идёт скачивание (`dlActive`) —
-    «Скачивание уже идёт» (повторный `download` не шлётся); иначе `pageAction('download', …)`; успех — тост
-    «Скачивание начато», кнопка синяя `rgba(24,98,170,0.94)` с пульсацией `.is-dl-active`, `aria-label`
-    «Скачивается…» / «Скачивается NN%». Первый `isDownloaded`-опрос — не раньше чем через 1.5 с после старта
-    (`pollCardDownloads`, backoff 1.5→15 с, до 5 минут на видео; при отсутствии активных загрузок не опрашивает);
-    `isDownloaded === true` → `downloaded=true`, галочка (`CHECK_PATH`), зелёный фон `rgba(31,122,74,0.94)`, «Скачано»;
-    `isDownloaded === false` при возврате на страницу сбрасывает устаревшую подсветку «Скачано». События `type:"download"` (если нативный слой
+    «Скачивание уже идёт» (повторный `download` не шлётся); иначе `pageAction('download', …)`. Нативный слой тоже
+    проверяет `QUEUED/RUNNING/DONE` и возвращает `{"ok":true,"state":"active"|"done"}` без создания дубля; `ERROR`/
+    `CANCELED` можно повторить. Успешная новая постановка (`state:"queued"` или нет поля) — тост «Скачивание начато»,
+    кнопка синяя `rgba(24,98,170,0.94)` с пульсацией `.is-dl-active`, `aria-label` «Скачивается…» / «Скачивается NN%».
+    Первый опрос `downloadState` — не раньше чем через 1.5 с после старта (`pollCardDownloads`, backoff 1.5→15 с, до 5
+    минут на видео; при отсутствии активных загрузок не опрашивает): `running/queued` обновляют проценты, `done` —
+    галочка (`CHECK_PATH`), зелёный фон `rgba(31,122,74,0.94)`, «Скачано»; `error` — красный фон
+    `rgba(120,30,30,0.92)`, «Ошибка загрузки»; `canceled`/исчезнувшая запись (`none` дольше 20 с) снимают ожидание и
+    возвращают «Скачать видео». Запасной вариант для старого моста — `isDownloaded`; `isDownloaded === false` при
+    возврате на страницу сбрасывает устаревшую подсветку «Скачано». События `type:"download"` (если нативный слой
     начнёт их слать) обновляют состояние карточки для любого `videoId` мгновенно (`running`/`done`/`error`), ошибка —
     фон `rgba(120,30,30,0.92)`, «Ошибка загрузки». Общее состояние хранится в `state.cardFlags[videoId]`
     (`deferred`, `downloaded`, `dlActive`, `dlProgress`, `dlError`, `dlStartedAt`), синхронизируется с флагами
-    watch-страницы (`refreshCurrentFlags`, шторка, `applyDownloadEvent`, `pollDownloadState`) в обе стороны.
+    watch-страницы (`refreshCurrentFlags`, шторка, `applyDownloadEvent`, `applyDownloadStatus`, `pollDownloadState`) в обе стороны.
 - Данные карточки: `videoId` — из ссылки миниатюры (`a.ytLockupViewModelContentImage`, `a.media-item-thumbnail-container`,
   `a.shortsLockupViewModelHostEndpoint`, `a.YtmCompactMediaItemImage`, запасные `a[href*="/watch?v="]`,
   `a[href*="/shorts/"]`, `a[href*="/live/"]`, `a[href*="youtu.be/"]`; regex по `v=`, `/shorts/`, `/live/`, `/embed/`,
@@ -426,10 +391,16 @@ box-shadow:0 -16px 40px rgba(0,0,0,0.5)`. Стиль повторяет утве
    только если `hello()`/`status` вернул необязательные счётчики (см. раздел 2); иначе `display:none`. «Отложенные» —
    нейтральный бейдж `#3A3A3A`; «Загрузки» — `active/total` (или `total` / `active`) красным `rgba(255,0,51,0.18)`/`#FF6B84`,
    когда есть активные (`active > 0`), иначе нейтральный.
-6. **«Проверить обновления»** `#ytu-check-update` (`data-a="checkUpdate"`): текстовая кнопка по центру, 100% ширины,
+6. **«Автозагрузка отложенных»** `#ytu-auto-download` (`data-a="toggleAutoDownload"`): полноширинная
+   кнопка-переключатель высотой 44px (48px на ≥600px), radius 11, `#272727`, подпись слева и бейдж состояния
+   `#ytu-auto-download-state` справа («Вкл» зелёный / «Выкл» серый), `aria-pressed`. При открытии шторки
+   состояние читается через `getAutoDownloadDeferred`, клик шлёт `setAutoDownloadDeferred {value}` и показывает тост
+   «Автозагрузка отложенных: вкл/выкл». По умолчанию включено. Тот же переключатель есть на экране «Отложенные»
+   в `WebLibraryActivity`.
+7. **«Проверить обновления»** `#ytu-check-update` (`data-a="checkUpdate"`): текстовая кнопка по центру, 100% ширины,
    высота 36px (44px на ≥600px), прозрачный фон, 12px/500, `#AAAAAA`, `margin-top:6px`. Клик: `pageAction('checkUpdate','{}')`
    и закрытие шторки (всегда, см. раздел 2).
-7. **«Закрыть»** `#ytu-panel-close`: 100% ширины, высота 44px, radius 12, прозрачный фон, 13.5px/600 (14px на ≥600px),
+8. **«Закрыть»** `#ytu-panel-close`: 100% ширины, высота 44px, radius 12, прозрачный фон, 13.5px/600 (14px на ≥600px),
    `#AAAAAA`, `margin-top:2px`.
 
 Кнопки шторки (кроме `×`) не имеют `disabled`; состояние передаётся текстом/цветом/иконкой. Все кнопки — `<button type="button">`.
@@ -437,25 +408,25 @@ box-shadow:0 -16px 40px rgba(0,0,0,0.5)`. Стиль повторяет утве
 **Фокус и клавиатура.** При открытии шторки фокус ставится на `×` (`state.ui.closeBtn`); при закрытии возвращается на элемент,
 с которого шторка открывалась (`state.lastFocus`, обычно `#ytu-gear`). `panelButtons()` собирает кнопки шторки в порядке DOM
 и пропускает невидимые (включая кнопки внутри скрытого `#ytu-ctx`). Порядок обхода:
-- на странице видео: `×` → «Отложить» → «Скачать» → «Отложенные» → «Загрузки» → «Проверить обновления» → «Закрыть»;
-- вне видео: `×` → «Отложенные» → «Загрузки» → «Проверить обновления» → «Закрыть».
+- на странице видео: `×` → «Отложить» → «Скачать» → «Отложенные» → «Загрузки» → «Автозагрузка отложенных» → «Проверить обновления» → «Закрыть»;
+- вне видео: `×` → «Отложенные» → «Загрузки» → «Автозагрузка отложенных» → «Проверить обновления» → «Закрыть».
 
 `keydown` на `document` в capture-фазе работает только при `state.panelOpen` (вне шторки глобальные стрелки/Enter не перехватываются):
 `Escape` закрывает шторку; `ArrowUp`/`ArrowDown`/`ArrowLeft`/`ArrowRight` переводят фокус по кругу с `preventDefault`;
 `Home`/`End` — первая/последняя кнопка; `Enter`/`Space` не перехватываются — срабатывает штатный клик браузера по `<button>`.
 
 **Широкие экраны (≥600px).** `applyWideControls()` в `applyLayout()` (пересчёт в `tick()` при смене `isWide()`) выставляет inline
-размеры: `#ytu-gear` 44×44 (иконка 24), `#ytu-bg` высота 44 / 14px (иконка 20, в overlay-режиме padding `0 14px 0 11px` и
-пересчёт координат), `×` 44×44, `#ytu-check-update` 44px, контекстные кнопки 44px/13px, кнопки разделов 56px/14px,
-«Закрыть» 44px/14px, кнопки на превью карточек 44×44 (иконка 24). Пункты нижней навигации остаются 56px высотой,
-`min-width:44px`, подпись 10px. В `#ytu-focus-style` есть дублирующее `@media (min-width:600px){min-width:44px;min-height:44px}`
-для `#ytu-root button, #ytu-bg, #ytu-gear, #ytu-nav-deferred, #ytu-nav-downloads`.
+размеры: `#ytu-gear` 44×44 (иконка 24), `#ytu-auto-download` 48px, `×` 44×44, `#ytu-check-update` 44px,
+контекстные кнопки 44px/13px, кнопки разделов 56px/14px, «Закрыть» 44px/14px, кнопки на превью карточек 44×44 (иконка 24).
+Пункты нижней навигации остаются 56px высотой, `min-width:44px`, подпись 10px. В `#ytu-focus-style` есть
+дублирующее `@media (min-width:600px){min-width:44px;min-height:44px}` для `#ytu-root button, #ytu-gear,
+#ytu-nav-deferred, #ytu-nav-downloads`.
 
 **`#ytu-focus-style`** — один `<style>` в `document.head` (`textContent`, без `innerHTML`, повторно не вставляется):
 - `#ytu-root button:focus,[data-ytu-ui] button:focus,button[data-ytu-ui]:focus { outline:2px solid #ff3d3d !important; outline-offset:2px !important; }`
-  (покрывает кнопки в шторке, встроенные `#ytu-gear`, `#ytu-bg`, `#ytu-nav-*` и кнопки на превью `.ytu-thumb-btn`);
+  (покрывает кнопки в шторке, встроенные `#ytu-gear`, `#ytu-nav-*` и кнопки на превью `.ytu-thumb-btn`);
 - `#ytu-nav-deferred:active,#ytu-nav-downloads:active,#ytu-nav-deferred:focus,#ytu-nav-downloads:focus { color:#F1F1F1 !important; }`
-  плюс `:hover` и `#ytu-gear:active,#ytu-bg:active { opacity:0.82 !important; }`;
+  плюс `:hover` и `#ytu-gear:active { opacity:0.82 !important; }`;
 - `.ytu-thumb-btn { transition: background .15s ease, border-color .15s ease, transform .1s ease; }`,
   `.ytu-thumb-btn:active { transform: scale(0.9) !important; }`,
   `@keyframes ytu-thumb-pulse { 0%,100%{opacity:1} 50%{opacity:0.55} }`,
@@ -471,9 +442,6 @@ box-shadow:0 -16px 40px rgba(0,0,0,0.5)`. Стиль повторяет утве
 Селекторы встраивания — вспомогательные; при их отсутствии скрипт не падает и не создаёт плавающих элементов:
 - нет шапки/логотипа → `#ytu-gear` не вставлена (шторка недоступна, пока YouTube не отрисует шапку);
 - нет нижней панели → пункты «Отложенные»/«Загрузки» не вставлены;
-- нет родных `.ytp-*` контролов и нет `#player-container-id` → компактная кнопка «Фон» внутри контейнера плеера
-  (`fallback`, см. раздел 4);
-- нет ни контролов, ни контейнера плеера → «Фон» не показывается;
 - карточка без ссылки на видео/миниатюры или плейлист-подборка → кнопок на превью нет; если разметка карточек YouTube
   изменится и селекторы карточек перестанут находить элементы, кнопки на превью просто не появятся (остальные функции
   работают как раньше).
@@ -499,7 +467,7 @@ box-shadow:0 -16px 40px rgba(0,0,0,0.5)`. Стиль повторяет утве
 ```
 Классы `ytp-chrome-bottom` / `ytp-right-controls` в мобильном DOM отсутствуют (скрытая десктопная хромка удаляется из DOM
 вместе с `ytp-hide-controls`). В fullscreen (`document.fullscreenElement`) YouTube делает `#player-container-id`
-`position:fixed; inset:0` (412×915), контролы уезжают вниз (`bottom:94px`), кнопка «Фон» пересчитывает координаты.
+`position:fixed; inset:0` (412×915), контролы уезжают вниз (`bottom:94px`).
 
 Карточки:
 - **Главная / подписки / rich-grid** (`YTM-RICH-ITEM-RENDERER`): `YT-LOCKUP-VIEW-MODEL > .ytLockupViewModelHost
@@ -583,10 +551,8 @@ box-shadow:0 -16px 40px rgba(0,0,0,0.5)`. Стиль повторяет утве
 - При скрытии страницы (`visibilitychange` hidden, `pagehide`, `window.__ytuOnHidden()`) работает авто-фон (раздел «Авто-фон при скрытии страницы»).
 - Прогрев: при входе на `/watch`, `/shorts/`, `/live/` один раз на `videoId` уходит `warm`.
 - Fullscreen: `fullscreenchange` / `webkitfullscreenchange`, а также классы `ytp-fullscreen` / `ytm-fullscreen`.
-  В fullscreen шторка закрывается, тост скрывается; встроенные кнопки остаются в шапке/плеере (кнопка «Фон» внутри контролов
-  или в `#player-container-id`, который сам становится fullscreen-элементом, доступна и в полноэкранном режиме;
-  `positionOverlayButton` пересчитывает координаты от нового прямоугольника контейнера). После выхода из fullscreen
-  видимость тоста возвращается.
+  В fullscreen шторка закрывается и тост скрывается; встроенные кнопки остаются в родной шапке/навигации
+  (в плеер ничего не добавляется). После выхода из fullscreen видимость тоста возвращается.
 - Перерисовка YouTube: если заменена шапка/нижняя панель/контролы плеера, `ensureEmbedded()` (тик/`yt-navigate-finish`/
   debounce после мутаций) переставляет те же узлы в новые контейнеры. Встроенные кнопки создаются один раз при сборке UI,
   поэтому если YouTube удалил их из DOM вместе с контейнером, узлы остаются в памяти отсоединёнными и вставляются обратно
@@ -605,210 +571,99 @@ box-shadow:0 -16px 40px rgba(0,0,0,0.5)`. Стиль повторяет утве
 node --check android\YtUnblock\app\src\main\assets\web\inject.js
 ```
 
-### Fake-DOM smoke (`%TEMP%\opencode\ytu-smoke-embed.js`)
+Fake-DOM smoke (`%TEMP%\opencode\ytu-smoke-embed.js`): **`passed: 40, failed: 0`**. Проверяются guard,
+встраивание шестерёнки и навигации, отсутствие кнопки «Фон» в DOM (встроенных узлов ровно 3:
+`#ytu-gear`, `#ytu-nav-deferred`, `#ytu-nav-downloads`), идемпотентность, авто-фон
+(`visibilitychange`/`pagehide`/`__ytuOnHidden`, пауза/нулевая позиция/лента не запускают),
+`__ytuResumeFromBackground`, шторка, D-pad-порядок с переключателем «Автозагрузка отложенных»,
+`defer` с `autoDownload:true` (карточка переходит в «Скачивается…»), контекстные действия и дедупликация
+`download` (повторный клик по «Скачано» не шлёт мост), `downloadState` (прогресс, `error` → «Ошибка
+загрузки», `canceled` → «Скачать», `done` → «Скачано»), карточки, SPA-перерисовки, широкие/узкие экраны.
 
-Для новой встроенной версии сделан отдельный smoke на расширенном fake DOM (мини-движок селекторов: теги, `#id`, `.class`,
-атрибуты, потомки, `>`; `insertBefore`/`closest`/`textContent`/`getComputedStyle`; управляемые часы). Старый
-`ytu-smoke-panel.js` относится к прежней капсуле и этой версией не используется. Команда:
+### Живая проверка на эмуляторе (реальный m.youtube.com, release web 1.2.3)
 
-```powershell
-node "$env:TEMP\opencode\ytu-smoke-embed.js" android\YtUnblock\app\src\main\assets\web\inject.js
-```
+Эмулятор `YtuPhone` (Android 15 x86_64, 1080×2400, WebView 124), release-сборка flavor `web`
+(versionCode 7), установлена через `adb install -r`, `POST_NOTIFICATIONS` выдано, данные приложения
+очищены (`pm clear`). Скриншоты и логи — `%TEMP%\opencode\ytu123-*.png` / logcat `YtuDiag`.
 
-Результат текущего прогона: **`passed: 37, failed: 0`** (`node --check` — OK). Проверяется:
+- **Длительное видео (проверка «зависания через ~15 с»).** Watch-страница
+  `https://www.youtube.com/watch?v=aqz-KE-bpKQ` (Big Buck Bunny): видео запущено тапом, сняты кадры
+  на ~4, ~30, ~60 и ~85 с — позиция/кадр меняются (часы 2:25 → 2:26, разные сцены), плеер не встал.
+  В логе за прогон нет `таймаут рукопожатия`, `лимит соединений`, `idle ... закрыт`, `503`,
+  `onReceivedError`/`ошибка`; медиа-соединение `CONNECT ...googlevideo.com:443` остаётся открытым
+  дольше 85 с (закрывается только при уходе со страницы). Воспроизвести «зависание через ~15 с» на
+  эмуляторе не удалось; причина жалобы на реальном телефоне не подтверждена (в 1.2.2 после handshake
+  уже стоял `soTimeout = 0`, а 15-секундный `readTimeout` ExoPlayer касался только нативного плеера,
+  не WebView). В 1.2.3: `LocalHttpProxy` — лимит 96 слотов, ограниченный пул потоков, keepAlive,
+  idle-reaper 180 с и логи слотов; `MergingMediaSourceFactory` — read/write 30 с и без `callTimeout`.
+- **Авто-фон (Home → возврат).** На играющем видео (позиция ~136 с) нажат Home: в логе
+  `web: фон: aqz-KE-bpKQ с позиции 136532 мс`, `web: фон(авто): нативный плеер запущен с 136532 мс`,
+  `MediaSession` перешёл в `BUFFERING` → `PLAYING` (позиция 198056 мс); возврат в activity:
+  `web: фон: возврат в приложение (авто), позиция 200688 мс`,
+  `web: фон: страница продолжила, нативный плеер остановлен`, `MediaSession` — `NONE`.
+  На паузе (кадр 4:03, воспроизведение остановлено) Home не запускает фон: новых записей `фон` нет,
+  `MediaSession` остаётся `NONE`.
+- **Автозагрузка отложенных.** Поиск `me at the zoo`, тап закладки на карточке «Me at the zoo»:
+  лог `web: автозагрузка отложенного jNQXAC9IVRw поставлена (720p)`, карточка сразу синяя
+  пульсирующая «Скачивается…», затем зелёная галочка «Скачано»; `DownloadService` скачал
+  `Me at the zoo [jNQXAC9IVRw].mp4` (744 413 байт). Повторный тап по галочке — тост «Уже скачано»,
+  новых `ENQUEUE`/`Скачано` в логе нет. Переключатель в нативном экране «Отложенные» —
+  `checkable=true`, `checked=true` → тап по строке → `checked=false`; после возврата в шторку
+  «Автозагрузка отложенных» показывает «Выкл», тап по строке в шторке — «Вкл» и лог
+  `web: автозагрузка отложенных: вкл` (состояние общее через `WebPrefs`).
+- **Плеер/шторка.** В плеере нет кнопок YtUnblock (только родные контролы YouTube); в шторке —
+  2×2 плитки (Обход/Порт/Аккаунт/Фон — статусная, не кнопка), «Отложенные»/«Загрузки»,
+  переключатель «Автозагрузка отложенных», «Проверить обновления», «Закрыть».
 
-- guard без моста и на чужом хосте: нет `__ytuInjected`, `__ytuOnHidden`, `__ytuResumeFromBackground`, `#ytu-root`,
-  `#ytu-focus-style`, `#ytu-gear` и вообще `[data-ytu-embed="1"]`; родные пункты Shorts/«+» не скрыты;
-- watch-страница с моками шапки (`ytm-mobile-topbar-renderer` + `.mobile-topbar-logo` + `.mobile-topbar-title`),
-  `ytm-pivot-bar-renderer` (Главная, Shorts, Создать, Подписки, Вы) и `ytm-player > .html5-video-player > .ytp-right-controls`:
-  `#ytu-root` содержит только `#ytu-toast` и `#ytu-panel`, `#ytu-capsule`/`.capsule` отсутствуют, подложенные
-  `.ytu-card-actions`/`.ytu-card-btn` удалены и новые не появляются;
-  `#ytu-gear` — `<button type="button">` сразу после названия YouTube в шапке;
-  Shorts и «+» скрыты (`display:none`, `data-ytu-hidden="1"`), «Главная»/«Подписки»/«Вы» не тронуты, видимый порядок в `.pivot-bar`:
-  Главная → `#ytu-nav-deferred` → `#ytu-nav-downloads` → Подписки → Вы; у пунктов 56px, 10px, `#AAAAAA`, SVG 22px, `type="button"`,
-  `data-ytu-ui="1"`;
-  `#ytu-bg` — `<button type="button">` внутри `.ytp-right-controls`, иконка + текст «Фон»; всего ровно 4 встроенных узла;
-- идемпотентность: 5 тиков по 700 мс — те же узлы, по одному id, 4 встроенных узла, Shorts/«+» по-прежнему скрыты, порядок в панели прежний;
-- `#ytu-focus-style` один: focus-ring `2px solid #ff3d3d`, `offset 2px`, `:active/:focus` для пунктов навигации `#F1F1F1`,
-  `@media (min-width:600px)` с `min-width/min-height:44px`, без упоминаний `#ytu-capsule`;
-- ручная кнопка «Фон» (`#ytu-bg.click()`): `background` с `{videoId,title,channel}` без `auto`/`positionMs`, `aria-busy="true"` до `ready`,
-  после `ready` ожидание снимается; повторный вызов не шлёт второй `background`;
-- авто-фон: `visibilitychange hidden` шлёт `background` с `auto:true` и `positionMs`; повторные `__ytuOnHidden()` и `pagehide`
-  в том же скрытии — no-op; `ready` завершает ожидание; возврат в foreground сбрасывает латч; `player.playing`/`resolving`
-  с тем же `videoId` блокирует повтор; пауза, `currentTime === 0` и лента авто-фон не запускают;
-- `__ytuOnHidden()` шлёт `auto:true` один раз, второй вызов `false`; `__ytuResumeFromBackground(3456, true)` возвращает `true`,
-  снимает mute, ставит `currentTime`, вызывает `play()`; `play=false` не вызывает `play`, отрицательная/NaN позиция игнорируется,
-  без `<video>` — `false`; `stop` из JS не вызывается;
-- шторка по клику `#ytu-gear`: `display:flex`, фон листа `#1F1F1F`, радиус `22px 22px 0 0`, padding `9px 16px 18px`, max-width 520px,
-  скрим `rgba(0,0,0,0.62)`, handle 38×4, заголовок «YtUnblock», пилюля «Обход активен» (`#7EE2A8`), сетка 2×2 `display:grid` из 4 плиток
-  `#272727` min-height 58px, порт `1080`, бейджи `3` и `1/2` (при счётчиках в `hello()`), тексты «Отложенные», «Загрузки»,
-  «Проверить обновления», «Закрыть»; фокус после открытия — на `#ytu-panel-x`;
-- контекстный блок: `#ytu-ctx` `display:flex` на watch, тексты «Отложить»/«Скачать», при открытии вызываются `isDeferred` и `isDownloaded`;
-- все кнопки шторки — `<button type="button">`, фокусируемы; D-pad-порядок на видео:
-  `ytu-panel-x → ytu-ctx-defer → ytu-ctx-download → ytu-open-deferred → ytu-open-downloads → ytu-check-update → ytu-panel-close`;
-  стрелки по кругу, `Home`/`End`, `Enter`/`Space` не перехватываются; `Escape` закрывает и возвращает фокус на `#ytu-gear`;
-  вне шторки `ArrowDown`/`Enter` не перехватываются;
-- контекстные действия: «Отложить» шлёт `defer` один раз с `{videoId,title,channel}`, текст становится «В отложенных» (`#7EE2A8`),
-  тост «Добавлено в отложенные», шторка остаётся открытой, повторный клик — тост «Уже в отложенных» без нового вызова;
-  «Скачать» шлёт `download` и показывает «Скачивается…» (`#3ea6ff`), событие `download` c `progress:0.42` → «Скачивается 42%»,
-  `state:'done'` → «Скачано»; повторное скачивание + `isDownloaded=true` + сдвиг часов на 2 с + тик → «Скачано» (опрос);
-  после переоткрытия шторки тексты «Скачано»/«В отложенных» подтверждаются флагами;
-- бейджи скрываются (`display:none`), если `hello()` без счётчиков; возвращаются при их наличии;
-- `openDeferred`/`openDownloads` из шторки шлют `{}` и закрывают шторку; кнопки навигации `#ytu-nav-deferred`/`#ytu-nav-downloads`
-  шлют те же действия; `#ytu-check-update` шлёт `checkUpdate` с `{}` и закрывает шторку, в том числе при ошибке моста
-  (`ok:false`, пишется `warn` в лог);
-- плитка «Фон»: `Выключен` → `Играет` → `Ошибка` → `Выключен` по событиям плеера;
-- лента (`/`): `#ytu-bg` нет в DOM, шестерёнка и пункты навигации на месте, `#ytu-ctx` `display:none` и его кнопки пропускаются D-pad
-  (порядок `× → Отложенные → Загрузки → Проверить обновления → Закрыть`), карточные кнопки не создаются; возврат на watch возвращает «Фон» и контекст;
-- SPA-перерисовки: замена шапки (шестерёнка переезжает в новую, ровно одна), замена `ytm-pivot-bar-renderer` (новые Shorts/«+» скрыты,
-  порядок верный, дубликатов нет), замена `.ytp-right-controls` (`#ytu-bg` переезжает в новые контролы, всего 4 встроенных узла);
-- широкий экран (960px): `#ytu-gear` 44×44, `#ytu-bg` высота/min-height/min-width 44, `×` 44, `#ytu-check-update` min-height 44,
-  контекстные кнопки и кнопки разделов ≥44, «Закрыть» 44, пункты навигации 56px/10px; узкий (360px): 40/38/36/44/40/52/36;
-- fallback без родных контролов: `#ytu-bg` внутри `ytm-player`, `position:absolute; right:8px; bottom:46px`, у корня выставлен
-  `position:relative`, фон `rgba(0,0,0,0.55)`; класс `ytp-autohide` на корне скрывает кнопку, снятие — показывает; при появлении
-  `.ytp-right-controls` кнопка переезжает туда, `position` корня восстанавливается, дубликатов нет, ручной «Фон» шлёт payload без `auto`;
-- только шапка (нет навигации и плеера): шестерёнка встроена, `#ytu-nav-*` и `#ytu-bg` отсутствуют, ровно 1 встроенный узел,
-  шторка открывается из шестерёнки, контекст виден на watch, `warn`-логов нет;
-- fullscreen-класс: шторка закрывается, тост скрывается, `#ytu-bg` остаётся в контролах, `#ytu-gear` на месте; после выхода всё работает;
-- смена якоря логотипа (ссылка-логотип с текстом `YouTube` без отдельного заголовка): шестерёнка сразу после ссылки, дубля нет;
-- мобильный плеер `m.youtube.com` (`#player-container-id > #player > #movie_player > .html5-video-container` нулевой высоты
-  + `#player-control-container … #player-control-overlay.new-controls > .player-controls-content > .player-controls-bottom-right`):
-  `#ytu-bg` внутри `#player-container-id` (не в `.html5-video-container`), `position:absolute; right:80px; bottom:33px;
-  z-index:25; display:inline-flex` (видима при `ytp-hide-controls`/`ytp-autohide`), фон `rgba(0,0,0,0.62)`, радиус `18px`, текст
-  «Фон»; при fullscreen-растяжении контейнера (412×915, fullscreen-кнопка уезжает вниз) координаты пересчитываются
-  (`right:80px; bottom:97px`); ручной клик шлёт `background` без `auto`/`positionMs`, после `ready` фон `rgba(220,0,0,0.82)`;
-  `warn`-логов нет;
-- карточка-`yt-lockup-view-model` (как на главной): контейнер `[data-ytu-thumb-actions="1"]` в `.ytLockupViewModelHost`
-  (`position:absolute; top:8px; right:8px; z-index:4`, хосту при `static` ставится `relative`), две кнопки
-  `<button type="button">` 36×36 `border-radius:50%`, `data-ytu-ui="1"`, aria-label «Отложить в Отложенные»/«Скачать видео»,
-  заголовок/канал из `h3[title]`/`yt-content-metadata-view-model`; флаги `isDeferred`/`isDownloaded` запрошены по одному разу;
-  клик «Отложить»: `defaultPrevented`, `stopPropagation`, `defer` с `{videoId,title,channel,url}`, зелёная закладка
-  (`rgba(31,122,74,0.94)`, `aria-pressed="true"`, «Уже в отложенных»), тост «Добавлено в отложенные», повторный клик без
-  нового вызова моста («Уже в отложенных»); клик «Скачать»: `download` с теми же полями, `.is-dl-active`, синий фон
-  `rgba(24,98,170,0.94)`, «Скачивается…», тост «Скачивание начато», повторный клик «Скачивание уже идёт» без второго
-  `download`; через 1.5 с опрос `isDownloaded=true` → «Скачано» (зелёный, класс снят), повторный клик «Уже скачано»;
-- карточки поиска/шортсов/канала: `ytm-video-with-context-renderer > ytm-media-item` (один контейнер на карточку внутри
-  `ytm-thumbnail-cover`, заголовок/канал из `h3.media-item-headline`/byline, уже отложенное видео сразу зелёное);
-  `ytm-shorts-lockup-view-model` (`placement="tl"`, `left:8px; right:auto; top:32px`, заголовок без « - play Short»);
-  `ytm-compact-video-renderer` (`data-size="compact"`, кнопки 32×32, иконка 18px, `h4.YtmCompactMediaItemHeadline`);
-  плейлист-подборка (`yt-collection-thumbnail-view-model`) и карточка внутри `#player-container-id` кнопок не получают;
-  идемпотентные тики не пересоздают узлы; переиспользование карточки под новый `videoId` обновляет данные и сбрасывает
-  состояние; удалённая карточка → контейнер удалён; на ширине 960px кнопки 44×44;
-- навигация при изначально пустом `ytm-pivot-bar-renderer`: пара `#ytu-nav-*` вставляется в пустой бар, повторные тики не
-  ломаются, после появления `.pivot-bar` с вкладками Home/Shorts/You кнопки переезжают в него, Shorts скрыт, порядок
-  Home → `#ytu-nav-deferred` → `#ytu-nav-downloads` → You, `warn`-логов нет.
-
-Fake DOM не проверяет реальную вёрстку WebView, поведение `visibilitychange` на устройстве и нативную сторону
-(`__ytuOnHidden` из `onStop()`, остановку ExoPlayer по `true` от `__ytuResumeFromBackground`).
-
-### Живая проверка на эмуляторе (реальный m.youtube.com)
-
-Эмулятор `YtuPhone` (Android 15 x86_64, 1080×2400, WebView 124, userdebug), release-сборка flavor `web`, туннель через
-стратегию `oob` (автоподбор после сброса нерабочей `split`). DOM снимался через CDP (`webview_devtools_remote_<pid>`,
-`Runtime.evaluate`); для этого в `WebShellActivity.kt` временно включался `WebView.setWebContentsDebuggingEnabled(true)`,
-после проверки строка возвращена к `if (BuildConfig.DEBUG) WebView.setWebContentsDebuggingEnabled(true)`.
-Отмечу: на userdebug-эмуляторе (`ro.debuggable=1`) WebView отдаёт devtools-сокет даже без явного включения; в финальном
-release-APK вызова `setWebContentsDebuggingEnabled` нет (R8/компилятор вырезает ветку `BuildConfig.DEBUG=false`).
-
-Наблюдения (скриншоты `%TEMP%\opencode\ytu21-*.png`):
-- **watch** (`/watch?v=aqz-KE-bpKQ`): `#ytu-bg` → `#player-container-id`, rect `[264,209 68×38]`, `position:absolute`, фон
-  `rgba(0,0,0,0.62)`, радиус `18px`, z-index `25`, `elementFromPoint` в центре кнопки — сама кнопка. С родными контролами
-  (тап по видео) «Фон» стоит справа от таймера «0:38 / 10:34» и слева вплотную к кнопке полноэкранного режима, не перекрывая
-  таймлайн; при скрытых контролах остаётся видимой в правом нижнем углу видео.
-- **тап «Фон»** (обычный режим): лог `web: фон: aqz-KE-bpKQ с позиции 27715 мс`, тост «Играет в фоне», `MediaSession`
-  `PLAYING`, фон кнопки `rgba(220,0,0,0.82)`, фокус на `#ytu-bg` (focus-ring виден). Payload без `auto`.
-- **fullscreen**: после тапа по кнопке полноэкранного режима `document.fullscreenElement === #player-container-id`
-  (rect `[0,0 412×915]`), `#ytu-bg` внутри него, rect `[264,780 68×38]` (`right:80px; bottom:97px`); тап по кнопке в
-  полноэкранном режиме → лог `web: фон: aqz-KE-bpKQ с позиции 63867 мс`, «Играет в фоне».
-- **авто-фон**: `window.__ytuOnHidden()` при играющем видео вернул `true`, второй вызов — `false` (латч); в логе
-  `web: фон(авто): запрос устарел (снова в приложении)` — нативная сторона штатно отклонила авто-команду, т.к. activity
-  была на переднем плане.
-- **главная** (`https://m.youtube.com/`): 8 контейнеров на карточках (`yt-lockup-view-model`, `rect [326,106 78×36]`,
-  `data-size="normal"`, 36px); плейлист-подборка «Общая психология…» без кнопок; у карточек корректные `title`/`channel`
-  («Big Buck Bunny» / «Blender», «Me at the zoo - 20 Years Later» / «Cody Hales»). После перезапуска уже отложенное
-  видео (`YE7VzlLtp-4`) сразу показано зелёной закладкой (флаг из нативного хранилища).
-- **тап «Отложить» на карточке**: `preventDefault`/`stopPropagation`, URL остался `https://m.youtube.com/` (watch не
-  открылся), тост «Добавлено в отложенные», кнопка зелёная «Уже в отложенных»; нативный экран «Отложенные» (нижняя
-  навигация) показывает «Big Buck Bunny» первым (добавлено 21 дек.).
-- **тап «Скачать» на карточке**: тост «Скачивание начато», `DownloadService` получил `ACTION_ENQUEUE`, кнопка синяя
-  пульсирующая «Скачивается…», через 1.5 с — зелёная галочка «Скачано»; в нативном экране «Загрузки» появилась запись с
-  корректным заголовком («Me at the zoo - 20 Years Later» — «Готово, 11.4 МБ»; другая карточка «GPT 6.3 ASTRA…» —
-  «Ошибка загрузки» из-за резолвера/туннеля, не из-за UI).
-- **поиск** (`/results?search_query=music`): 32 контейнера — 2 крупных результата (`ytm-media-item`, 36px, top-right) и
-  полка Shorts (compact 32px, top-left, `top:28px` ниже бейджа «New»); тап «Отложить» на первом результате — тост
-  «Добавлено в отложенные», кнопка зелёная, URL не изменился; «Отложенные» пополнились.
-- **канал** (`/@BlenderOfficial/videos`): 30 компактных карточек (`ytm-compact-video-renderer`, `data-size="compact"`,
-  32px, `rect [99,473 68×32]`, заголовок из `h4.YtmCompactMediaItemHeadline`).
-- **логи**: `YtuWeb` без `warn` после фикса навигации (до него на главной дважды падал `placeNavPair`: `appendChild …
-  The new child element contains the parent`).
-
-Не проверено вживую: подписки (аккаунт не авторизован в эмуляторе), планшет/ТВ-ширина ≥600px на реальном устройстве
-(только fake DOM), страницы `/shorts/<id>` и `/live/<id>` (кнопка «Фон» там уйдёт в `fallback`/`overlay` по общим
-правилам), нативные события `type:"download"`, длительная работа после многих SPA-переходов.
-
-### Headless Chromium на синтетической странице
-
-Дополнительно `inject.js` прогнан в headless Chrome (`--headless=new`, реальный DOM/CSS/`getComputedStyle`,
-`history.pushState`, `KeyboardEvent`, `element.click()`) на локальной HTTPS-странице с хостом `m.youtube.com`
-и синтетической разметкой YouTube (шапка, `ytm-player` с `.ytp-right-controls`, нижняя панель, `<video>`, карточка с `<img>`).
-Проверки: **56/56 PASS**, `warn`-логов нет. Подтверждено в реальном браузере: позиция шестерёнки после названия YouTube и размер 40×40
-(innerWidth 500 < 600), скрытие Shorts/«+» и видимый порядок 5 пунктов, высота пункта 56px, цвет `rgb(170,170,170)`, подпись 10px,
-иконка 22×22, `#ytu-bg` внутри `.ytp-right-controls` (высота 38px, белый текст, «Фон»), ручной `background` без `auto`/`positionMs`,
-открытие шторки с фоном `rgb(31,31,31)`, радиусами 22px, прижатием к низу вьюпорта, фокус на `×`, порядок D-pad и `ArrowDown`/`End`/`Home`,
-`defer`/`download` и события скачивания (чужой `videoId` игнорируется, свой показывает 42%), `checkUpdate` и закрытие, отсутствие перехвата
-стрелок вне шторки, `openDeferred`/`openDownloads` из навигации, `Esc` с возвратом фокуса, переезд `#ytu-bg` и пунктов навигации после
-замены контролов/панели, отсутствие `#ytu-bg` и скрытие контекста на `/`, ровно 4 встроенных узла. Скриншот шторки на 500×950 визуально
-совпал с мокапом (handle, бренд, заголовок, зелёная пилюля, сетка 2×2, кнопки разделов с бейджами `3`/`1/2`, «Проверить обновления», «Закрыть»).
-
-Ограничения этой проверки: разметка синтетическая (не настоящий `m.youtube.com`), headless Chrome не даёт ширину окна меньше 500 CSS px
-(поэтому узкие 360–400 px и ширина ≥600 px проверены только fake-DOM smoke и расчётом inline-стилей), полноэкранный режим и
-авто-фон/возврат из фона проверены только в fake DOM. Прогон относится к версии до добавления overlay-режима «Фон»
-(`#player-container-id`) и кнопок на превью карточек — они покрыты fake-DOM smoke (37 проверок) и живой проверкой на эмуляторе
-(раздел «Живая проверка на эмуляторе»), в headless Chrome на синтетической странице не перепрогонялись.
+Не проверено вживую на финальной сборке: `/shorts/<id>` и `/live/<id>`, подписки (аккаунт не
+авторизован), ширина ≥600px/ТВ (только fake DOM), нативные события `type:"download"` (не шлются),
+реальный телефон `10284333CF003242` (был `unauthorized`, не трогался).
 
 ### Ручной чек-лист на устройстве
 
 1. Шапка: шестерёнка сразу после логотипа/названия YouTube, выглядит родной (40px, без плашки), на ТВ/широком экране — 44px; нажатие открывает шторку.
 2. Нижняя навигация: пунктов Shorts и «+» нет, пустых дыр нет; порядок Главная → Отложенные → Загрузки → Подписки → Вы; нажатие
    «Отложенные»/«Загрузки» открывает нативные экраны библиотеки; нажатый пункт подсвечивается `#F1F1F1`; на ТВ пункты фокусируемы пультом.
-3. Видео: «Фон» (наушники + подпись, тёмная пилюля) в правом нижнем углу плеера — при видимых контролах вплотную слева от
-   кнопки полноэкранного режима в одном ряду с таймером, при скрытых контролах остаётся видимой; не перекрывает play/паузу,
-   таймлайн и таймер; в полноэкранном режиме остаётся доступной (пересчитывает позицию).
-4. «Фон» вручную: «Готовим поток…» → «Играет в фоне» (кнопка с красноватым фоном); ошибка → `Фон: ...` и обычный вид кнопки.
-5. Авто-фон: при играющем видео выключить экран / Home / переключить приложение — звук продолжается без нажатия «Фон»; на паузе, при
-   `currentTime === 0` и на ленте не запускается; повторное скрытие после возврата снова срабатывает; на устройстве проверить, что `onStop()`
-   вызывает `window.__ytuOnHidden()` и что `background` уходит с `auto:true` и `positionMs`.
-6. Возврат из фона: `window.__ytuResumeFromBackground(positionMs, play)` снимает mute, ставит позицию, запускает видео (если `play !== false`)
-   и сбрасывает подсветку «Фон»; `stop` из JS не вызывается.
-7. Шторка на видео: фон `#1F1F1F`, радиусы 22px сверху, handle, «YtUnblock» + зелёная пилюля «Обход активен», сетка 2×2 (Обход/Порт/Аккаунт/Фон),
+3. Видео: в плеере нет встроенных кнопок YtUnblock (ни «Фон», ни других) — только родные контролы YouTube.
+4. Авто-фон: при играющем видео выключить экран / Home / переключить приложение — в логе
+   `web: фон: <id> с позиции ... мс` и `web: фон(авто): нативный плеер запущен с ... мс`, `MediaSession` переходит в `PLAYING`;
+   на паузе, при `currentTime === 0` и на ленте фон не запускается; повторное скрытие после возврата снова срабатывает.
+   На устройстве проверить, что `onStop()` вызывает `window.__ytuOnHidden()` и что `background` уходит с `auto:true` и `positionMs`.
+5. Возврат из фона: `web: фон: возврат в приложение (авто), позиция ... мс` и `web: фон: страница продолжила, нативный плеер остановлен`,
+   `MediaSession` — `NONE`; `window.__ytuResumeFromBackground(positionMs, play)` снимает mute, ставит позицию и запускает видео
+   (если `play !== false`); `stop` из JS не вызывается.
+6. Шторка на видео: фон `#1F1F1F`, радиусы 22px сверху, handle, «YtUnblock» + зелёная пилюля «Обход активен», сетка 2×2 (Обход/Порт/Аккаунт/Фон — плитка-статус),
    контекстный блок «Отложить»/«Скачать», две большие кнопки разделов с бейджами (если нативный слой присылает счётчики; иначе без бейджей),
-   «Проверить обновления» текстом, «Закрыть»; лист не вылезает за экран, прокручивается при необходимости.
-8. Контекстные кнопки на видео: «Отложить» → «В отложенных» (зелёным), тост «Добавлено в отложенные», повторно — «Уже в отложенных»;
-   «Скачать» → «Скачивается…» (после готовности/переоткрытия шторки — «Скачано»); на ленте блока нет; при переходе на другое видео состояние обновляется.
-9. «Проверить обновления»: вызывает `checkUpdate` (после добавления нативного обработчика — запускает проверку), шторка закрывается; пока обработчика
+   переключатель «Автозагрузка отложенных», «Проверить обновления» текстом, «Закрыть»; лист не вылезает за экран, прокручивается при необходимости.
+7. Контекстные кнопки на видео: «Отложить» → «В отложенных» (зелёным), тост «Добавлено в отложенные» (или «Отложено, скачивание начато» при
+   автозагрузке), повторно — «Уже в отложенных»; «Скачать» → «Скачивается…»/проценты (после готовности — «Скачано», ошибка — «Ошибка загрузки»,
+   отмена — снова «Скачать»); на ленте блока нет; при переходе на другое видео состояние обновляется.
+8. «Проверить обновления»: вызывает `checkUpdate` (после добавления нативного обработчика — запускает проверку), шторка закрывается; пока обработчика
    нет — шторка тоже закрывается, в логе `warn inject:checkUpdate`.
-10. Шторка: закрытие по фону, `×`, «Закрыть», `Esc`; с пульта стрелки/`Home`/`End`/`Enter` работают, focus-ring виден; порядок обхода как в разделе 4;
-    вне шторки пульт/стрелки работают в YouTube как обычно.
-11. Лента, поиск, канал, рекомендации: «Фон» отсутствует, шестерёнка в шапке и «Отложенные»/«Загрузки» в нижней панели на месте;
+9. Шторка: закрытие по фону, `×`, «Закрыть», `Esc`; с пульта стрелки/`Home`/`End`/`Enter` работают, focus-ring виден; порядок обхода как в разделе 4;
+   вне шторки пульт/стрелки работают в YouTube как обычно.
+10. Лента, поиск, канал, рекомендации: встроенных кнопок в плеере нет, шестерёнка в шапке и «Отложенные»/«Загрузки» в нижней панели на месте;
     на каждой карточке-видео поверх миниатюры две компактные кнопки (закладка и стрелка) в правом верхнем углу (Shorts — слева под бейджем «New»),
     плейлисты-подборки без кнопок; кнопки не перекрывают длительность/бейджи.
-12. Переходы SPA (видео → лента → другое видео, Shorts, live): кнопки не дублируются, не пропадают, «Фон» появляется/исчезает по контексту; после
+11. Переходы SPA (видео → лента → другое видео, Shorts, live): кнопки не дублируются, не пропадают; после
     перерисовки плеера/шапки/панели/ленты кнопки возвращаются на место.
-13. Полноэкранный режим: шторка закрыта, тост скрыт, «Фон» доступна (рядом с кнопкой выхода из полноэкранного режима при видимых контролах).
-14. ТВ/широкий экран (≥600px): кнопки не меньше 44px по высоте/ширине (в т.ч. на превью карточек), шапка/навигация/шторка не вылезают за экран.
-15. Страница входа Google: UI отсутствует.
-16. Карточки: тап по закладке → тост «Добавлено в отложенные», кнопка зелёная с залитой закладкой, видео не открывается; повторный тап —
-    «Уже в отложенных»; тап по стрелке → «Скачивание начато», кнопка синяя пульсирует, затем зелёная галочка «Скачано», видео не открывается;
-    уже отложенные/скачанные видео при загрузке страницы сразу подсвечены; нативный экран «Отложенные»/«Загрузки» пополняется с корректным заголовком.
+12. Полноэкранный режим: шторка закрыта, тост скрыт, встроенных кнопок в плеере нет.
+13. ТВ/широкий экран (≥600px): кнопки не меньше 44px по высоте/ширине (в т.ч. на превью карточек), шапка/навигация/шторка не вылезают за экран.
+14. Страница входа Google: UI отсутствует.
+15. Карточки: тап по закладке при включённой автозагрузке → тост «Отложено, скачивание начато», кнопка зелёная с залитой закладкой,
+    стрелка синяя пульсирует «Скачивается…» → зелёная галочка «Скачано», видео не открывается; при выключенной автозагрузке — тост
+    «Добавлено в отложенные». Повторный тап по закладке — «Уже в отложенных»; по уже скачанному — «Уже скачано» без второго
+    `ENQUEUE`; во время активной загрузки — «Скачивание уже идёт». Ошибка загрузки — красная кнопка/тост, `canceled` возвращает «Скачать».
+    Уже отложенные/скачанные видео при загрузке страницы сразу подсвечены; нативный экран «Отложенные»/«Загрузки» пополняется
+    с корректным заголовком, переключатель «Автозагрузка отложенных» доступен с accessibility (`toggleable` + `Switch`).
 
 ## 8. Риски и непроверенное
 
 - Разметка реального `m.youtube.com` проверена на эмуляторе Android 15 (WebView 124, 412×842 CSS px): мобильный плеер,
   главная, поиск, канал и рекомендации (см. раздел 7 «Живая проверка на эмуляторе»). Разметка YouTube меняется: селекторы
   карточек (`yt-lockup-view-model`, `ytm-video-with-context-renderer`, `ytm-compact-video-renderer`,
-  `ytm-shorts-lockup-view-model`) и плеера (`#player-container-id`, `.player-controls-bottom-right`) покрыты запасными
-  вариантами, но при смене имён кнопки на превью могут перестать появляться, а «Фон» уйдёт в `fallback`-режим.
-  Если якорь логотипа не найден, `#ytu-gear` не вставляется и шторка остаётся недоступной (плавающего запасного UI по требованию нет).
+  `ytm-shorts-lockup-view-model`) покрыты запасными вариантами, но при смене имён кнопки на превью могут перестать
+  появляться. Если якорь логотипа не найден, `#ytu-gear` не вставляется и шторка остаётся недоступной (плавающего запасного UI по требованию нет).
 - В верхней панели: если логотип и название YouTube свёрстаны иначе (например, название внутри ссылки без классов), кнопка встанет после ссылки-логотипа;
   возможное смещение на 1–2 соседних элемента в нестандартной вёрстке. Если `a[href="/"]` в шапке — не логотип, а служебная ссылка без логотипа/слова
   YouTube, она не выбирается; при наличии `#logo`/`.mobile-topbar-logo` приоритет у них.
@@ -818,52 +673,40 @@ release-APK вызова `setWebContentsDebuggingEnabled` нет (R8/компи�
   при перерисовке (например, полностью пересобирает контейнер), кнопки вернутся при следующем тике (≤700 мс) — возможен короткий «прыжок».
   При пустом на старте `ytm-pivot-bar-renderer` наши кнопки временно вставляются прямо в него и переезжают в `.pivot-bar`, когда YouTube
   дорисует вкладки; до этого момента навигация может выглядеть как только «Отложенные»/«Загрузки».
-- «Фон» в плеере (мобильный overlay-режим): кнопка закреплена в `#player-container-id` с `right:80px; bottom:33px` и рассчитана на
-  стандартную геометрию `.player-controls-bottom-right` (48×44, `right:24px; bottom:30px`, 412px ширины). Координаты пересчитываются
-  от фактических прямоугольников контейнера и кнопки fullscreen, поэтому при другой ширине/полноэкранном режиме кнопка остаётся слева
-  от fullscreen; если YouTube поменяет размеры так, что правая группа контролов станет шире 80px или переедет, кнопка может наложиться
-  на соседние иконки — тогда нужно скорректировать зазор/привязку в `positionOverlayButton`. На очень узком плеере (<220×120) кнопка
-  уходит в угол 8/8px. Подпись «Фон» видна всегда (на 412px ширина кнопки ~68px). В `native`-режиме (десктопная хромка `.ytp-*`)
-  кнопка по-прежнему добавляется последним ребёнком в `.ytp-right-controls`/`.ytp-chrome-controls`/`.ytp-chrome-bottom` — на реальном
-  мобильном `m.youtube.com` этот режим не наблюдался (`.ytp-chrome-bottom` отсутствует в DOM), поведение проверено только fake DOM/headless.
-- `fallback`-режим (нет ни `.ytp-*`, ни `#player-container-id`): кнопка внутри контейнера плеера (`right:8px; bottom:46px`),
-  `.html5-video-container` исключён из корней; на `/shorts/` и `/live/` реальная разметка не проверялась — возможное наложение на
-  правый рейл действий Shorts. Скрытие при автозатухании контролов в `fallback` эвристическое (классы `ytp-autohide`/`ytp-hide-controls`/
-  `ytp-autohide-active` на корне или `opacity:0` у панели контролов); если YouTube скрывает контролы иначе, кнопка останется видимой
-  (в overlay-режиме кнопка намеренно видна всегда).
-- `position:relative` на fallback-корне и на static-хосте карточки выставляется inline с `!important` и восстанавливается при переходе
-  в другой режим/очистке; если YouTube сам поменяет inline-`position` узла, сохранённое значение может оказаться устаревшим (косметический риск).
+- `position:relative` на static-хосте карточки выставляется inline с `!important` и восстанавливается при очистке/удалении
+  контейнера; если YouTube сам поменяет inline-`position` узла, сохранённое значение может оказаться устаревшим (косметический риск).
 - Кнопки на превью карточек: `IntersectionObserver`-запрос флагов даёт `isDeferred`/`isDownloaded` только для попавших в зону видимости
   карточек (по одному разу на `videoId`); нативный слой не пушит события об изменениях, поэтому при возврате в приложение
   (`visibilitychange` visible) кэш флагов сбрасывается и видимые карточки перепроверяются (`revalidateCardFlags`) — после удаления
-  загрузки/отложенного подсветка сбрасывается. `isDownloaded` в `WebBridge` теперь `true` только для `DownloadStatus.DONE`
-  (а не для любого статуса): после `download` карточка переходит в «Скачано» после завершения загрузки (опрос с backoff 1.5→15 с,
-  до 5 минут); ошибка/отмена не подсвечиваются как «Скачано». Для карточек без названия канала в DOM (компактные карточки канала) `channel` передаётся
-  пустым — мост использует только `videoId`, `url`, `title`. Клик по кнопке на превью останавливает всплытие, но если YouTube навесит
-  навигацию на `pointerup`/`touchend` родительской ссылки в обход `click`, он всё же может открыть видео — в проверенных карточках
-  (lockup, media-item, shorts, compact) навигация не срабатывала.
-- Широкие экраны (≥600px) для кнопок на превью и overlay-режима «Фон» проверены только fake DOM (на эмуляторе ширина 412px);
+  загрузки/отложенного подсветка сбрасывается. `isDownloaded` в `WebBridge` `true` только для `DownloadStatus.DONE`; после
+  `download`/автозагрузки карточка опрашивает `downloadState` (прогресс, `error` → «Ошибка загрузки», `canceled` → снова «Скачать»,
+  `done` → «Скачано»; опрос с backoff 1.5→15 с, до 5 минут). Дедупликация: JS не шлёт повторный `download` для `downloading`/`downloaded`,
+  нативный слой проверяет `QUEUED/RUNNING/DONE` в `WebBridge`/`WebLibraryActivity`/`DownloadService.enqueue`. Для карточек без
+  названия канала в DOM (компактные карточки канала) `channel` передаётся пустым — мост использует только `videoId`, `url`, `title`.
+  Клик по кнопке на превью останавливает всплытие, но если YouTube навесит навигацию на `pointerup`/`touchend` родительской ссылки
+  в обход `click`, он всё же может открыть видео — в проверенных карточках (lockup, media-item, shorts, compact) навигация не срабатывала.
+- Широкие экраны (≥600px) для кнопок на превью проверены только fake DOM (на эмуляторе ширина 412px);
   подписки не проверялись (аккаунт не авторизован в эмуляторе).
 - Прокрутка/высота: `#ytu-sheet` ограничен `max-height:min(88vh,760px)` и `overflow-y:auto`; на очень низких экранах (ландшафт/ТВ с малым окном)
   шторка прокручивается, но D-pad-фокус не прокручивает её к кнопке автоматически (браузерный `focus()` обычно делает это сам).
 - Бейджи «Отложенные»/«Загрузки» скрыты, пока нативный `hello()`/`status` не начнёт присылать счётчики (текущий `WebBridge.hello()` их не содержит).
   Без счётчиков кнопки разделов выглядят как в мокапе, но без цифр.
-- Прогресс скачивания в контекстной кнопке: текущий `WebBridge` не пушит события скачивания, поэтому после `download` показывается «Скачивается…»
-  без процентов; «Скачано» появляется после опроса `isDownloaded` (раз в 1.5 с, пока шторка открыта, до 5 минут) или при переоткрытии шторки/возврате
-  в приложение. Если скачивание завершится после закрытия шторки, при следующем открытии/возврате флаг обновится. Если скачивание упало и нативный слой
-  не шлёт событие ошибки, кнопка может оставаться «Скачивается…» до переоткрытия шторки (или пока не придёт `isDownloaded:true`/событие ошибки).
+- Прогресс скачивания в контекстной кнопке/карточках: `WebBridge.pushEvent()` не шлёт события скачивания, поэтому статус берётся
+  опросом `downloadState` (раз в 1.5 с с backoff до 15 с, пока шторка открыта/активна карточка, до 5 минут): показываются проценты,
+  «Скачано» при `done`, «Ошибка загрузки» при `error`, сброс ожидания при `canceled`/исчезновении записи. При переоткрытии шторки/возврате
+  в приложение флаги и `downloadState` запрашиваются заново.
 - `checkUpdate` на нативной стороне добавляется отдельным агентом; до этого каждый клик даёт `warn` в лог (шторка закрывается, тоста нет).
 - `hello()` схема не зафиксирована; при новых ключах статус покажет `неизвестно`/`нет данных`, пока не добавлен alias. Текущие ключи `WebBridge`
-  (`tunnel`, `httpPort`, `signedIn`, `mode`) поддержаны, счётчики — опциональны.
+  (`tunnel`, `httpPort`, `signedIn`, `autoDownloadDeferred`, `mode`) поддержаны или опциональны, счётчики — опциональны.
 - Android back может уйти назад по WebView вместо закрытия шторки; закрывают `×`, фон, «Закрыть» и `Esc`. Нативная Activity может сама вызывать
   `window.YtuClosePanel()`.
-- `pageAction` синхронный: открытие шторки делает до двух запросов флагов (+`hello`, `playerState`), смена видео — два запроса флагов, клик действия — один
-  вызов; каждый вызов блокирует JS-поток на время работы нативного слоя. Опрос `isDownloaded` в `tick` выполняется только при открытой шторке и активном
+- `pageAction` синхронный: открытие шторки делает до трёх запросов флагов (+`hello`, `playerState`), смена видео — два-три запроса, клик действия — один
+  вызов; каждый вызов блокирует JS-поток на время работы нативного слоя. Опрос `downloadState` в `tick` выполняется только при открытой шторке и активном
   локальном ожидании скачивания, не чаще раза в 1.5 с (и не дольше 5 минут).
 - Шторка не является полноценным focus trap: стрелки/`Home`/`End` ходят по кнопкам шторки, `Escape` закрывает и возвращает фокус, но `Tab` может
-  уйти на элементы страницы за шторкой. Вне шторки обработчик клавиш ничего не перехватывает; встроенные кнопки навигации/шестерёнка/«Фон» —
+  уйти на элементы страницы за шторкой. Вне шторки обработчик клавиш ничего не перехватывает; встроенные кнопки навигации/шестерёнка —
   обычные `<button>`, их фокус и активацию с пульта/клавиатуры обеспечивает браузер/WebView.
-- «Фон» (ручной и авто) после `ok` ждёт событие плеера: если WebView скрыт и события не пушатся, через 20 с сработает таймаут (тост не виден, в лог
+- Авто-фон после `ok` ждёт событие плеера: если WebView скрыт и события не пушатся, через 20 с сработает таймаут (тост не виден, в лог
   уйдёт `inject:background: таймаут`). При возврате в foreground `playerState` синхронизирует состояние, а таймаут продлевается.
 - Авто-фон вызывается и из `pagehide`, который в Chromium приходит не только при уходе в фон, но и при перезагрузке/уходе со страницы с играющим видео.
   Если нативная сторона не должна запускать фон в таком случае, различать `onStop()` и `pagehide` нужно на нативном слое (или убрать `pagehide` из триггеров).
@@ -875,9 +718,9 @@ release-APK вызова `setWebContentsDebuggingEnabled` нет (R8/компи�
 - `__ytuResumeFromBackground` сбрасывает `state.player = null`, поэтому плитка `Фон` в шторке показывает «Выключен» до следующего события
   `playerState`/`YtuNativeEvent`.
 - Fullscreen без Fullscreen API и без классов `ytp/ytm-fullscreen` не детектируется; тогда нативная оболочка должна скрывать WebView. В детектируемом
-  fullscreen встроенные кнопки остаются в DOM (в шапке/плеере) — если YouTube в полноэкранном режиме прячет шапку/панель, они скрыты вместе с ней.
-- `defer` считается идемпотентным: шторка не шлёт повторный `defer` для уже отложенного текущего видео (тост «Уже в отложенных»), но после перезагрузки
-  страницы/сброса состояния нативная сторона всё равно должна дедуплицировать по `videoId`.
+  fullscreen встроенные кнопки остаются в DOM (в шапке/навигации) — если YouTube в полноэкранном режиме прячет шапку/панель, они скрыты вместе с ней.
+- `defer` идемпотентен и в JS (повторный тап — «Уже в отложенных»), и нативно (`DeferredRepository.add` + `findBlocking` по `videoId` для
+  `QUEUED/RUNNING/DONE`; `recentAutoDeferred` ставится только после успешного `enqueue`, при ошибке метка не остаётся).
 - Нет действия удаления из отложенных: контракт его не содержит.
 - Инлайновые стили кнопок заданы с `!important`, поэтому CSS-правило `@media (min-width:600px)` само по себе их не увеличивает — реальные размеры на
   широких экранах задаёт `applyWideControls()`; при добавлении новых кнопок в шторку/встройку нужно учесть это в обеих ветках (широкая/узкая).

@@ -192,6 +192,29 @@ class DownloadsRepository(file: File) {
 
     fun find(id: String): DownloadItem? = _items.value.firstOrNull { it.id == id }
 
+    /**
+     * Загрузка этого видео, которая уже в очереди, идёт или завершена.
+     * Ошибка/отмена не считаются: их можно повторить. Вызов синхронизирован,
+     * чтобы проверка и постановка в очередь не создавали дубль.
+     */
+    @Synchronized
+    fun findBlocking(videoId: String): DownloadItem? {
+        if (videoId.isBlank()) return null
+        return _items.value.firstOrNull { item ->
+            item.videoId == videoId && (
+                item.status == DownloadStatus.QUEUED ||
+                    item.status == DownloadStatus.RUNNING ||
+                    item.status == DownloadStatus.DONE
+                )
+        }
+    }
+
+    /** Последняя запись по videoId (включая ERROR/CANCELED) — для статуса в UI. */
+    fun latestForVideo(videoId: String): DownloadItem? {
+        if (videoId.isBlank()) return null
+        return _items.value.filter { it.videoId == videoId }.maxByOrNull { it.createdAt }
+    }
+
     private fun persist() {
         val array = JSONArray()
         _items.value.forEach { array.put(it.toJson()) }

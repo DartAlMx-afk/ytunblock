@@ -18,8 +18,10 @@ import ru.ytunblock.app.download.DownloadService
 import ru.ytunblock.app.util.YouTubeUrl
 import ru.ytunblock.app.web.TunnelLog
 import ru.ytunblock.app.web.WebPlayback
+import ru.ytunblock.app.web.WebPrefs
 import ru.ytunblock.app.web.WebTunnelController
 import java.lang.ref.WeakReference
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Мост между m.youtube.com внутри WebView и нативным приложением.
@@ -33,7 +35,7 @@ class WebBridge(
 ) {
 
     /**
-     * Действия уровня экрана (например «Фон»). Activity реализует интерфейс
+     * Действия уровня экрана (фоновый плеер). Activity реализует интерфейс
      * и регистрируется слабой ссылкой — мост не держит её жёстко.
      */
     interface BackgroundHandler {
@@ -41,8 +43,9 @@ class WebBridge(
          * true — команда принята; результат придёт из JS-колбэка.
          *
          * @param startPositionMs позиция со страницы из payload (0 — неизвестна).
-         * @param auto true — запрос от страницы при уходе в фон (скрытие экрана,
-         *        Home), false — ручная кнопка «Фон».
+         * @param auto запрос от страницы при уходе в фон (скрытие экрана,
+         *        Home/onStop); страница всегда шлёт true, false оставлен для
+         *        совместимости со старыми вызовами.
          */
         fun onBackgroundRequest(
             videoId: String,
@@ -74,6 +77,12 @@ class WebBridge(
 
     private val app: YtApp get() = context.applicationContext as YtApp
 
+    /** Недавние автозагрузки из «Отложенных»: защита от дублей до появления записи в репозитории. */
+    private val recentAutoDeferred = ConcurrentHashMap<String, Long>()
+
+    /** Сериализует проверку и постановку автозагрузки, чтобы два defer не создали дубль. */
+    private val autoDeferredLock = Any()
+
     /** Первый запрос страницы: окружение, версия, состояние туннеля. */
     @JavascriptInterface
     fun hello(): String = try {
@@ -83,6 +92,7 @@ class WebBridge(
             put("tunnel", WebTunnelController.isRunning())
             put("httpPort", WebTunnelController.httpPort.value)
             put("signedIn", isSignedIn())
+            put("autoDownloadDeferred", WebPrefs.autoDownloadDeferred(context))
             put("mode", "web")
         }.toString()
     } catch (t: Throwable) {
@@ -138,15 +148,32 @@ class WebBridge(
                         TunnelLog.add("web", "отложить: страница не передала videoId")
                         fail("не удалось определить видео")
                     } else {
+                        val url = payload.optString("url")
+                            .ifBlank { YouTubeUrl.watchUrl(videoId) }
+                        val title = payload.optString("title")
+                            .ifBlank { "Видео YouTube" }
                         app.deferred.add(
                             DeferredItem(
                                 id = videoId,
-                                url = payload.optString("url").ifBlank { YouTubeUrl.watchUrl(videoId) },
-                                title = payload.optString("title").ifBlank { "Видео YouTube" },
+                                url = url,
+                                title = title,
                                 addedAt = System.currentTimeMillis(),
                             ),
                         )
-                        ok()
+                        // Как на ПК: новое отложенное видео сразу ставится на
+                        // скачивание, если автозагрузка включена (по умолчанию).
+                        val auto = maybeAutoDownloadDeferred(videoId, url, title)
+                        val existing = if (auto) null else app.downloads.findBlocking(videoId)
+                        JSONObject().apply {
+                            put("ok", true)
+                            put("autoDownload", auto)
+                            if (existing != null) {
+                                put(
+                                    "downloadState",
+                                    if (existing.status == DownloadStatus.DONE) "done" else "active",
+                                )
+                            }
+                        }.toString()
                     }
                 }
 
@@ -156,18 +183,88 @@ class WebBridge(
                         TunnelLog.add("web", "загрузка: страница не передала videoId")
                         fail("не удалось определить видео")
                     } else {
-                        val url = payload.optString("url").ifBlank { YouTubeUrl.watchUrl(videoId) }
-                        // Движок yt-dlp в web-сборке инициализируется лениво:
-                        // загрузке он может понадобиться как резервный путь.
-                        app.initEngine()
-                        DownloadService.enqueue(
-                            context = context,
-                            url = url,
-                            title = payload.optString("title").takeIf { it.isNotBlank() },
-                            quality = settings().quality,
-                        )
-                        ok()
+                        val existing = app.downloads.findBlocking(videoId)
+                        if (existing != null) {
+                            val state = if (existing.status == DownloadStatus.DONE) "done" else "active"
+                            TunnelLog.add(
+                                "web",
+                                "загрузка $videoId: уже ${if (state == "done") "скачано" else "в очереди/идёт"} — дубль не создаём",
+                            )
+                            JSONObject().apply {
+                                put("ok", true)
+                                put("state", state)
+                                put("progress", (existing.progress.coerceIn(0f, 1f) * 100f).toDouble())
+                            }.toString()
+                        } else {
+                            val url = payload.optString("url").ifBlank { YouTubeUrl.watchUrl(videoId) }
+                            val title = payload.optString("title").takeIf { it.isNotBlank() }
+                            val started = runCatching {
+                                // Движок yt-dlp в web-сборке инициализируется лениво:
+                                // загрузке он может понадобиться как резервный путь.
+                                app.initEngine()
+                                DownloadService.enqueue(
+                                    context = context,
+                                    url = url,
+                                    title = title,
+                                    quality = settings().quality,
+                                )
+                            }
+                            if (started.isSuccess) {
+                                JSONObject().apply {
+                                    put("ok", true)
+                                    put("state", "queued")
+                                }.toString()
+                            } else {
+                                val message = started.exceptionOrNull()?.message
+                                    ?: "не удалось запустить загрузку"
+                                TunnelLog.add("web", "загрузка $videoId не поставлена: $message")
+                                fail(message)
+                            }
+                        }
                     }
+                }
+
+                "downloadState" -> {
+                    val videoId = videoIdOf(payload)
+                    val item = if (videoId.isBlank()) null else app.downloads.latestForVideo(videoId)
+                    JSONObject().apply {
+                        put("ok", true)
+                        put(
+                            "state",
+                            when (item?.status) {
+                                DownloadStatus.QUEUED -> "queued"
+                                DownloadStatus.RUNNING -> "running"
+                                DownloadStatus.DONE -> "done"
+                                DownloadStatus.ERROR -> "error"
+                                DownloadStatus.CANCELED -> "canceled"
+                                null -> "none"
+                            },
+                        )
+                        put("progress", ((item?.progress ?: 0f).coerceIn(0f, 1f) * 100f).toDouble())
+                        put("error", item?.error ?: JSONObject.NULL)
+                    }.toString()
+                }
+
+                "getAutoDownloadDeferred" -> JSONObject().apply {
+                    put("ok", true)
+                    put("value", WebPrefs.autoDownloadDeferred(context))
+                }.toString()
+
+                "setAutoDownloadDeferred" -> {
+                    val enabled = if (payload.has("value")) {
+                        payload.optBoolean("value", true)
+                    } else {
+                        payload.optBoolean("enabled", true)
+                    }
+                    WebPrefs.setAutoDownloadDeferred(context, enabled)
+                    TunnelLog.add(
+                        "web",
+                        "автозагрузка отложенных: ${if (enabled) "вкл" else "выкл"}",
+                    )
+                    JSONObject().apply {
+                        put("ok", true)
+                        put("value", enabled)
+                    }.toString()
                 }
 
                 "isDeferred" -> {
@@ -290,6 +387,57 @@ class WebBridge(
 
     // ------------------------------------------------------------- helpers
 
+    /**
+     * Автозагрузка нового отложенного видео. Не ставит дубль, если это видео
+     * уже скачивается или готово; ошибка/отмена не мешает новой попытке.
+     * @return true — загрузка поставлена в очередь этим вызовом.
+     */
+    private fun maybeAutoDownloadDeferred(videoId: String, url: String, title: String): Boolean {
+        if (!WebPrefs.autoDownloadDeferred(context)) {
+            TunnelLog.add("web", "автозагрузка отложенного $videoId: выключена в настройках")
+            return false
+        }
+        val now = System.currentTimeMillis()
+        synchronized(autoDeferredLock) {
+            val last = recentAutoDeferred[videoId]
+            if (last != null && now - last < AUTO_DEFERRED_DEDUPE_MS) {
+                TunnelLog.add("web", "автозагрузка отложенного $videoId: повтор пропущен")
+                return false
+            }
+            // Единая проверка с ручной загрузкой: QUEUED/RUNNING/DONE не
+            // дублируем, ERROR/CANCELED можно повторить.
+            if (app.downloads.findBlocking(videoId) != null) {
+                TunnelLog.add("web", "автозагрузка отложенного $videoId: уже есть в загрузках")
+                return false
+            }
+            val quality = settings().quality
+            // Движок yt-dlp — лениво, как в ручной загрузке: он резервный путь.
+            // Метку ставим только после успешной постановки: при ошибке
+            // повторная попытка не должна блокироваться на 10 секунд.
+            val started = runCatching {
+                app.initEngine()
+                DownloadService.enqueue(
+                    context = context,
+                    url = url,
+                    title = title,
+                    quality = quality,
+                )
+            }
+            if (started.isFailure) {
+                recentAutoDeferred.remove(videoId)
+                val message = started.exceptionOrNull()?.message ?: "неизвестная ошибка"
+                TunnelLog.add("web", "автозагрузка отложенного $videoId не поставлена: $message")
+                return false
+            }
+            recentAutoDeferred[videoId] = now
+            if (recentAutoDeferred.size > 128) {
+                recentAutoDeferred.entries.removeIf { now - it.value > AUTO_DEFERRED_DEDUPE_MS }
+            }
+            TunnelLog.add("web", "автозагрузка отложенного $videoId поставлена (${quality}p)")
+            return true
+        }
+    }
+
     private fun settings() = app.settings.settings.value
 
     private fun currentCookies(): String = settings().cookiesRaw
@@ -367,5 +515,6 @@ class WebBridge(
     private companion object {
         const val TAG = "YtuWeb"
         const val YOUTUBE_ORIGIN = "https://www.youtube.com"
+        const val AUTO_DEFERRED_DEDUPE_MS = 10_000L
     }
 }

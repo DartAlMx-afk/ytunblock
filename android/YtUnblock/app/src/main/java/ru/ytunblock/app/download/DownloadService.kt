@@ -187,7 +187,15 @@ class DownloadService : Service() {
             status = DownloadStatus.QUEUED,
             createdAt = System.currentTimeMillis(),
         )
-        repo.add(item)
+        // Единая точка дедупликации: даже если два интента пришли почти
+        // одновременно, в очереди не появится второй записи на то же видео.
+        synchronized(repo) {
+            if (videoId.isNotBlank() && repo.findBlocking(videoId) != null) {
+                Log.i(TAG, "загрузка $videoId пропущена: уже в очереди/идёт/готова")
+                return
+            }
+            repo.add(item)
+        }
         notifyProgress(item, 0f)
     }
 

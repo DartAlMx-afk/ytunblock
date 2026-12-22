@@ -17,6 +17,7 @@ object WebPrefs {
 
     private const val PREFS = "web-prefs"
     private const val KEY_STRATEGY = "strategyId"
+    private const val KEY_AUTO_DOWNLOAD_DEFERRED = "autoDownloadDeferred"
 
     fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -27,6 +28,17 @@ object WebPrefs {
 
     fun setStrategyId(context: Context, id: String) {
         prefs(context).edit().putString(KEY_STRATEGY, id).apply()
+    }
+
+    /**
+     * Автоматически ставить в загрузку новое видео, добавленное в «Отложенные»
+     * (как «Скачивать отложенные автоматически» на ПК). По умолчанию включено.
+     */
+    fun autoDownloadDeferred(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_AUTO_DOWNLOAD_DEFERRED, true)
+
+    fun setAutoDownloadDeferred(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_AUTO_DOWNLOAD_DEFERRED, enabled).apply()
     }
 
     /** Сброс: следующий старт туннеля снова подберёт стратегию. */

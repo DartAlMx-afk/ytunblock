@@ -13,10 +13,8 @@
  *   - gear (YtUnblock sheet) right after the YouTube logo in the top bar;
  *   - «Отложенные» / «Загрузки» items in the bottom pivot bar (Shorts and
  *     create «+» are hidden);
- *   - «Фон» in the player control bar on video pages: embedded into the native
- *     controls on the desktop-style player and docked right next to the
- *     fullscreen button inside `#player-container-id` on m.youtube.com's
- *     mobile player (visible at all times, also in fullscreen);
+ *   - background playback starts automatically when the page is hidden
+ *     (screen off / Home): there is no manual «Фон» button in the player;
  *   - compact «Отложить» / «Скачать» overlay buttons on the top corner of every
  *     video thumbnail in feeds, search, channel, watch-next and Shorts shelf.
  * The sheet (status tiles, sections, video context actions, update check,
@@ -60,7 +58,7 @@
   var C_ERROR = '#c96a6a';
   var GEAR_PATH = 'M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z';
   var PLAY_PATH = 'M8 5v14l11-7z';
-  var HEADSET_PATH = 'M12 3c-4.97 0-9 4.03-9 9v7c0 1.1.9 2 2 2h1c.55 0 1-.45 1-1v-6c0-.55-.45-1-1-1H4v-1c0-3.87 3.13-7 7-7s7 3.13 7 7v1h-2c-.55 0-1 .45-1 1v6c0 .55.45 1 1 1h1c1.1 0 2-.9 2-2v-7c0-4.97-4.03-9-9-9z';
+
   var BOOKMARK_PATH = 'M17 3H7c-1.1 0-2 .9-2 2v16l7-3 7 3V5c0-1.1-.9-2-2-2z';
   var BOOKMARK_ADD_PATH = 'M17 3H7c-1.1 0-2 .9-2 2v16l7-3 7 3V5c0-1.1-.9-2-2-2zm0 15-5-2.18L7 18V5h10v13zm-4-11h-2v2H9v2h2v2h2v-2h2V9h-2z';
   var DOWNLOAD_PATH = 'M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z';
@@ -105,6 +103,8 @@
     bgVideoId: '',
     bgTimer: 0,
     hiddenBgSent: false,
+    autoDownloadDeferred: true,
+    autoDownloadKnown: false,
     focusStyle: null,
     warmed: {},
     warmedOrder: [],
@@ -612,6 +612,161 @@
     return flagFrom(value, keys, 0);
   }
 
+  // Реальный статус загрузки из нативного репозитория: queued/running/done/
+  // error/canceled/none. null — старый мост без действия downloadState.
+  function queryDownloadState(videoId) {
+    var raw;
+    try {
+      raw = bridge.pageAction('downloadState', JSON.stringify({ videoId: videoId }));
+    } catch (error) {
+      logError('downloadState', error);
+      return null;
+    }
+    var value = parseJson(raw);
+    if (!value || typeof value !== 'object' || value.ok === false) {
+      return null;
+    }
+    var name = typeof value.state === 'string' ? value.state.toLowerCase() : '';
+    if (!name) {
+      return null;
+    }
+    var progress = null;
+    if (typeof value.progress === 'number' && isFinite(value.progress)) {
+      progress = value.progress;
+    }
+    return {
+      state: name,
+      progress: progress,
+      error: typeof value.error === 'string' ? value.error : ''
+    };
+  }
+
+  // Применяет статус загрузки к карточке (state.cardFlags[videoId]) и, если
+  // это текущее видео watch-страницы, к кнопке «Скачать» в шторке.
+  // done/error/canceled останавливают «Скачивается…».
+  function applyDownloadStatus(videoId, status) {
+    if (!videoId || !status) {
+      return;
+    }
+    var name = String(status.state || '').toLowerCase();
+    var flags = state.cardFlags[videoId] || (state.cardFlags[videoId] = {});
+    var isCurrent = !!(state.ctx && state.ctx.videoId === videoId);
+    if (name === 'done') {
+      delete state.cardDownloadActive[videoId];
+      flags.downloaded = true;
+      flags.dlActive = false;
+      flags.dlProgress = 100;
+      flags.dlError = '';
+      if (isCurrent) {
+        state.downloadedCurrent = true;
+        state.flagsVideoId = videoId;
+        state.dlActive = false;
+        state.dlProgress = 100;
+        state.dlError = '';
+      }
+    } else if (name === 'error') {
+      delete state.cardDownloadActive[videoId];
+      flags.downloaded = false;
+      flags.dlActive = false;
+      flags.dlProgress = null;
+      flags.dlError = status.error || 'ошибка';
+      if (isCurrent) {
+        state.downloadedCurrent = false;
+        state.dlVideoId = videoId;
+        state.dlActive = false;
+        state.dlError = flags.dlError;
+      }
+    } else if (name === 'canceled') {
+      delete state.cardDownloadActive[videoId];
+      flags.downloaded = false;
+      flags.dlActive = false;
+      flags.dlProgress = null;
+      flags.dlError = '';
+      if (isCurrent) {
+        state.downloadedCurrent = false;
+        state.dlActive = false;
+        state.dlError = '';
+      }
+    } else if (name === 'queued' || name === 'running') {
+      flags.downloaded = false;
+      flags.dlActive = true;
+      flags.dlError = '';
+      if (status.progress !== null && status.progress !== undefined && status.progress >= 0) {
+        flags.dlProgress = status.progress;
+      }
+      if (!flags.dlStartedAt) {
+        flags.dlStartedAt = nowMs();
+      }
+      if (state.cardDownloadActive[videoId]) {
+        state.cardDownloadActive[videoId].lastCheck = nowMs();
+      }
+      if (isCurrent) {
+        state.downloadedCurrent = false;
+        state.flagsVideoId = videoId;
+        state.dlVideoId = videoId;
+        state.dlActive = true;
+        state.dlError = '';
+        if (status.progress !== null && status.progress !== undefined && status.progress >= 0) {
+          state.dlProgress = status.progress;
+        }
+        state.dlCheckedAt = nowMs();
+      }
+    }
+    updateThumbVisualsFor(videoId);
+    if (isCurrent) {
+      applyCapsuleFlags();
+    }
+  }
+
+  // Разбирает ответ pageAction('download') и запускает локальное ожидание
+  // загрузки (или сразу «Скачано»). Возвращает нормализованное состояние:
+  // done / running / queued (active из моста превращается в running).
+  function applyDownloadResult(videoId, res) {
+    var resultState = 'queued';
+    var progress = null;
+    if (res && typeof res === 'object') {
+      if (typeof res.state === 'string' && res.state) {
+        resultState = res.state.toLowerCase();
+      }
+      if (typeof res.progress === 'number' && isFinite(res.progress)) {
+        progress = res.progress;
+      }
+    }
+    if (resultState === 'active') {
+      resultState = 'running';
+    }
+    if (resultState === 'none') {
+      resultState = 'queued';
+    }
+    if (resultState === 'done') {
+      applyDownloadStatus(videoId, { state: 'done', progress: 100, error: '' });
+      return 'done';
+    }
+    var at = nowMs();
+    var flags = state.cardFlags[videoId] || (state.cardFlags[videoId] = {});
+    flags.downloaded = false;
+    flags.dlActive = true;
+    flags.dlProgress = progress !== null ? progress : null;
+    flags.dlError = '';
+    flags.dlStartedAt = at;
+    state.cardDownloadActive[videoId] = { startedAt: at, lastCheck: at };
+    if (state.ctx && state.ctx.videoId === videoId) {
+      state.dlVideoId = videoId;
+      state.dlActive = true;
+      state.dlProgress = progress;
+      state.dlError = '';
+      state.dlStartedAt = at;
+      state.dlCheckedAt = 0;
+      state.downloadedCurrent = false;
+      state.flagsVideoId = videoId;
+    }
+    updateThumbVisualsFor(videoId);
+    if (state.ctx && state.ctx.videoId === videoId) {
+      applyCapsuleFlags();
+    }
+    return resultState;
+  }
+
   function toBool(value, depth) {
     if (typeof value === 'boolean') {
       return value;
@@ -951,6 +1106,46 @@
   // the app; the sheet is closed only after the bridge accepts the action.
   function openNativeScreen(action) {
     runAction(action, {}, '', closePanel);
+  }
+
+  function renderAutoDownloadSetting() {
+    if (!state.ui || !state.ui.autoDownload || !state.ui.autoDownloadState) {
+      return;
+    }
+    var on = state.autoDownloadDeferred !== false;
+    var row = state.ui.autoDownload;
+    var badge = state.ui.autoDownloadState;
+    badge.textContent = on ? 'Вкл' : 'Выкл';
+    badge.style.setProperty('background', on ? 'rgba(76,201,125,0.14)' : 'rgba(255,255,255,0.08)', 'important');
+    badge.style.setProperty('color', on ? '#7EE2A8' : '#C9C9C9', 'important');
+    row.setAttribute('aria-pressed', on ? 'true' : 'false');
+    row.title = on ? 'Автозагрузка отложенных: вкл' : 'Автозагрузка отложенных: выкл';
+  }
+
+  function refreshAutoDownloadSetting() {
+    var result = invoke('getAutoDownloadDeferred', {});
+    if (result.ok) {
+      var value = flagFrom(result.res, ['value', 'autoDownloadDeferred', 'enabled', 'on'], 0);
+      if (value !== null) {
+        state.autoDownloadDeferred = value;
+        state.autoDownloadKnown = true;
+      }
+    }
+    renderAutoDownloadSetting();
+  }
+
+  function toggleAutoDownloadSetting() {
+    var next = !(state.autoDownloadDeferred !== false);
+    var result = invoke('setAutoDownloadDeferred', { value: next });
+    if (!result.ok) {
+      showActionError(result);
+      return;
+    }
+    var applied = flagFrom(result.res, ['value', 'autoDownloadDeferred', 'enabled', 'on'], 0);
+    state.autoDownloadDeferred = applied === null ? next : applied;
+    state.autoDownloadKnown = true;
+    renderAutoDownloadSetting();
+    showToast(state.autoDownloadDeferred ? 'Автозагрузка отложенных: вкл' : 'Автозагрузка отложенных: выкл');
   }
 
   function checkUpdates() {
@@ -1317,6 +1512,63 @@
     actions.appendChild(deferred);
     actions.appendChild(downloads);
 
+    // Компактный переключатель «Автозагрузка отложенных» (аналог настройки ПК).
+    var autoRow = make('button', {
+      'width': '100%',
+      'height': '44px',
+      'min-height': '44px',
+      'margin-top': '8px',
+      'padding': '0 12px',
+      'display': 'flex',
+      'align-items': 'center',
+      'justify-content': 'space-between',
+      'gap': '10px',
+      'background': '#272727',
+      'color': C_TEXT,
+      'border': '1px solid rgba(255,255,255,0.06)',
+      'border-radius': '11px',
+      'font-family': FONT,
+      'font-size': '12.5px',
+      'font-weight': '600',
+      'line-height': '1',
+      'white-space': 'nowrap',
+      'cursor': 'pointer',
+      'touch-action': 'manipulation',
+      '-webkit-appearance': 'none',
+      'appearance': 'none',
+      'box-sizing': 'border-box'
+    });
+    autoRow.type = 'button';
+    autoRow.id = 'ytu-auto-download';
+    autoRow.setAttribute('data-a', 'toggleAutoDownload');
+    autoRow.title = 'Автозагрузка отложенных';
+    autoRow.setAttribute('aria-label', 'Автозагрузка отложенных');
+    var autoLabel = make('span', {
+      'min-width': '0',
+      'overflow': 'hidden',
+      'text-overflow': 'ellipsis',
+      'white-space': 'nowrap',
+      'pointer-events': 'none'
+    });
+    autoLabel.textContent = 'Автозагрузка отложенных';
+    var autoState = make('span', {
+      'flex': '0 0 auto',
+      'padding': '4px 9px',
+      'border-radius': '10px',
+      'font-size': '11px',
+      'font-weight': '700',
+      'line-height': '1',
+      'background': 'rgba(76,201,125,0.14)',
+      'color': '#7EE2A8',
+      'pointer-events': 'none',
+      'box-sizing': 'border-box'
+    });
+    autoState.id = 'ytu-auto-download-state';
+    autoState.textContent = 'Вкл';
+    autoRow.appendChild(autoLabel);
+    autoRow.appendChild(autoState);
+    bindTap(autoRow, toggleAutoDownloadSetting);
+
     // Quiet updater entry between the section buttons and «Закрыть».
     var checkButton = make('button', {
       'width': '100%',
@@ -1385,6 +1637,7 @@
     sheet.appendChild(grid);
     sheet.appendChild(ctxBlock);
     sheet.appendChild(actions);
+    sheet.appendChild(autoRow);
     sheet.appendChild(checkButton);
     sheet.appendChild(footer);
     overlay.appendChild(sheet);
@@ -1407,6 +1660,8 @@
     state.ui.closeFooter = footer;
     state.ui.panelActions = [deferred, downloads];
     state.ui.checkUpdate = checkButton;
+    state.ui.autoDownload = autoRow;
+    state.ui.autoDownloadState = autoState;
     state.ui.ctxBlock = ctxBlock;
     state.ui.ctxDefer = ctxDefer;
     state.ui.ctxDeferIcon = ctxDeferIcon;
@@ -1451,46 +1706,22 @@
       '#ytu-nav-deferred:active,#ytu-nav-downloads:active,#ytu-nav-deferred:focus,' +
       '#ytu-nav-downloads:focus{color:#F1F1F1 !important;}' +
       '#ytu-nav-deferred:hover,#ytu-nav-downloads:hover{color:#F1F1F1 !important;}' +
-      '#ytu-gear:active,#ytu-bg:active{opacity:0.82 !important;}' +
+      '#ytu-gear:active{opacity:0.82 !important;}' +
       '.ytu-thumb-btn{-webkit-tap-highlight-color:transparent !important;' +
       'transition:background 0.15s ease,border-color 0.15s ease,transform 0.1s ease !important;}' +
       '.ytu-thumb-btn:active{transform:scale(0.9) !important;}' +
       '@keyframes ytu-thumb-pulse{0%,100%{opacity:1;}50%{opacity:0.55;}}' +
       '.ytu-thumb-btn.is-dl-active{animation:ytu-thumb-pulse 1s ease-in-out infinite !important;}' +
       '@media (min-width:600px){' +
-      '#ytu-root button,#ytu-bg,#ytu-gear,#ytu-nav-deferred,#ytu-nav-downloads{' +
+      '#ytu-root button,#ytu-gear,#ytu-nav-deferred,#ytu-nav-downloads{' +
       'min-width:44px !important;min-height:44px !important;}}';
     host.appendChild(style);
     state.focusStyle = style;
   }
 
   // ---------------------------------------------------------------------
-  // Embedded controls: gear in the top bar, pivot items, player «Фон».
+  // Embedded controls: gear in the top bar and pivot items.
   // ---------------------------------------------------------------------
-
-  // Note: `.html5-video-container` is deliberately NOT a player root: on
-  // m.youtube.com it is a zero-height wrapper around <video>, so an absolute
-  // button anchored to it ends up off-screen above the player.
-  var PLAYER_ROOT_SELECTOR = 'ytm-player, ytd-player, .html5-video-player, #movie_player, ' +
-    '#player, .player-container, #player-container-id, ytm-watch-player';
-
-  var CONTROL_SELECTORS = [
-    '.html5-video-player .ytp-right-controls',
-    '.ytp-right-controls',
-    '.html5-video-player .ytp-chrome-controls',
-    '.ytp-chrome-controls',
-    '.html5-video-player .ytp-chrome-bottom',
-    '.ytp-chrome-bottom',
-    'ytm-player .ytm-player-controls',
-    'ytm-player .ytp-right-controls',
-    'ytm-player .ytp-chrome-bottom',
-    '.ytm-player-controls',
-    '.ytm-player-controls-right',
-    '.ytm-player-right-controls',
-    'ytm-player-controls',
-    '.ytm-player .player-controls',
-    '.player-controls-right'
-  ];
 
   function styleOf(node) {
     try {
@@ -1498,17 +1729,6 @@
     } catch (ignored) {
       return null;
     }
-  }
-
-  function isAttachedEl(node) {
-    var current = node;
-    while (current) {
-      if (current === document.documentElement || current.nodeType === 9) {
-        return true;
-      }
-      current = current.parentNode;
-    }
-    return false;
   }
 
   function isShownEl(node) {
@@ -1603,72 +1823,6 @@
     bindTap(gear, openPanel);
     state.ui.gearIcon = icon;
     return gear;
-  }
-
-  function bgButtonStyle() {
-    return {
-      'display': 'inline-flex',
-      'align-items': 'center',
-      'justify-content': 'center',
-      'gap': '4px',
-      'height': '38px',
-      'min-height': '38px',
-      'min-width': '44px',
-      'padding': '0 10px',
-      'margin': '0 2px',
-      'flex': '0 0 auto',
-      'align-self': 'center',
-      'position': 'relative',
-      'background': 'transparent',
-      'color': '#ffffff',
-      'border': '0',
-      'border-radius': '8px',
-      'font-family': FONT,
-      'font-size': '12px',
-      'font-weight': '600',
-      'line-height': '1',
-      'white-space': 'nowrap',
-      'cursor': 'pointer',
-      'box-sizing': 'border-box',
-      'vertical-align': 'middle',
-      'touch-action': 'manipulation',
-      'pointer-events': 'auto',
-      'text-transform': 'none',
-      'letter-spacing': 'normal',
-      '-webkit-appearance': 'none',
-      'appearance': 'none',
-      '-webkit-tap-highlight-color': 'transparent'
-    };
-  }
-
-  function buildBgButton() {
-    var button = make('button', bgButtonStyle());
-    button.type = 'button';
-    button.id = 'ytu-bg';
-    button.className = 'ytu-bg-btn';
-    button.setAttribute('data-ytu-ui', '1');
-    button.setAttribute('data-ytu-embed', '1');
-    button.setAttribute('data-ytu', '1');
-    button.setAttribute('data-a', 'background');
-    button.title = 'Играть в фоне';
-    button.setAttribute('aria-label', 'Играть в фоне');
-    var icon = svgIcon(HEADSET_PATH, 18, '0 0 24 24');
-    button.appendChild(icon);
-    var text = make('span', {
-      'font-size': 'inherit',
-      'font-weight': 'inherit',
-      'line-height': '1',
-      'white-space': 'nowrap',
-      'pointer-events': 'none'
-    });
-    text.textContent = 'Фон';
-    button.appendChild(text);
-    bindTap(button, function () {
-      handleVideoAction('background');
-    });
-    state.ui.bgIcon = icon;
-    state.ui.bgText = text;
-    return button;
   }
 
   function navButtonStyle() {
@@ -2630,7 +2784,17 @@
       return;
     }
     setCardFlag(payload.videoId, 'deferred', true);
-    showToast('Добавлено в отложенные');
+    if (result.res && result.res.autoDownload === true) {
+      applyDownloadResult(payload.videoId, { state: 'queued' });
+      showToast('Отложено, скачивание начато');
+    } else {
+      if (result.res && result.res.downloadState === 'done') {
+        applyDownloadResult(payload.videoId, { state: 'done', progress: 100 });
+      } else if (result.res && result.res.downloadState === 'active') {
+        applyDownloadResult(payload.videoId, { state: 'running' });
+      }
+      showToast('Добавлено в отложенные');
+    }
   }
 
   function cardDownload(wrap) {
@@ -2659,16 +2823,16 @@
       }
       return;
     }
-    var store = state.cardFlags[id] || (state.cardFlags[id] = {});
-    store.dlActive = true;
-    store.dlProgress = null;
-    store.dlError = '';
-    store.dlStartedAt = nowMs();
-    store.downloaded = false;
-    state.cardDownloadActive[id] = { startedAt: nowMs(), lastCheck: nowMs() };
-    updateThumbVisualsFor(id);
-    syncCurrentFromCard(id);
-    showToast('Скачивание начато');
+    var resState = result.res && typeof result.res === 'object' &&
+      typeof result.res.state === 'string' ? result.res.state.toLowerCase() : 'queued';
+    applyDownloadResult(id, result.res);
+    if (resState === 'done') {
+      showToast('Уже скачано');
+    } else if (resState === 'active') {
+      showToast('Скачивание уже идёт');
+    } else {
+      showToast('Скачивание начато');
+    }
   }
 
   // Throttled isDownloaded check for downloads started from thumbnail cards:
@@ -2710,16 +2874,32 @@
       }
       entry.lastCheck = now;
       entry.interval = Math.min(Math.round(interval * 1.5), DOWNLOAD_POLL_MAX_MS);
+      var dlStatus = queryDownloadState(id);
+      if (dlStatus) {
+        if (dlStatus.state === 'done' || dlStatus.state === 'error' ||
+            dlStatus.state === 'canceled') {
+          applyDownloadStatus(id, dlStatus);
+          continue;
+        }
+        if (dlStatus.state === 'running' || dlStatus.state === 'queued') {
+          entry.noneSince = 0;
+          applyDownloadStatus(id, dlStatus);
+          continue;
+        }
+        if (dlStatus.state === 'none') {
+          // Сервис мог ещё не успеть добавить запись; если она так и не
+          // появилась (удалена/не создана) — снимаем ожидание.
+          if (!entry.noneSince) {
+            entry.noneSince = now;
+          } else if (now - entry.noneSince > 20_000) {
+            applyDownloadStatus(id, { state: 'canceled', progress: null, error: '' });
+          }
+          continue;
+        }
+      }
       var done = queryFlag('isDownloaded', id);
       if (done === true) {
-        delete active[id];
-        var flags = state.cardFlags[id] || (state.cardFlags[id] = {});
-        flags.downloaded = true;
-        flags.dlActive = false;
-        flags.dlProgress = 100;
-        flags.dlError = '';
-        updateThumbVisualsFor(id);
-        syncCurrentFromCard(id);
+        applyDownloadStatus(id, { state: 'done', progress: 100, error: '' });
       }
     }
   }
@@ -3087,98 +3267,8 @@
     state.thumbById = index;
   }
 
-  // -- Player controls: «Фон» button --------------------------------------
-
-  function rectArea(node) {
-    try {
-      if (node && node.getBoundingClientRect) {
-        var rect = node.getBoundingClientRect();
-        return Math.max(0, (rect.width || 0) * (rect.height || 0));
-      }
-    } catch (ignored) {
-      // Layout info is a hint only.
-    }
-    return 0;
-  }
-
-  // Picks the "main" video when several <video> elements exist (feed previews,
-  // a minimized player): playing video with the largest area wins.
-  function fallbackVideo() {
-    var videos = qsa('video');
-    var best = null;
-    var bestScore = -Infinity;
-    for (var i = 0; i < videos.length && i < 12; i++) {
-      var video = videos[i];
-      if (!video) {
-        continue;
-      }
-      var shown = isShownEl(video);
-      if (!shown && best) {
-        continue;
-      }
-      var score = 0;
-      if (!video.paused && !video.ended) {
-        score += 4;
-        if ((Number(video.currentTime) || 0) > 0) {
-          score += 2;
-        }
-      }
-      score += Math.min(rectArea(video), 1e7) / 1e8;
-      if (score > bestScore) {
-        bestScore = score;
-        best = video;
-      }
-    }
-    return best;
-  }
-
-  function playerRootOf(node) {
-    if (!node) {
-      return null;
-    }
-    return closestIn(node, PLAYER_ROOT_SELECTOR);
-  }
-
-  function pickControlsContainer() {
-    for (var s = 0; s < CONTROL_SELECTORS.length; s++) {
-      var nodes = qsa(CONTROL_SELECTORS[s]);
-      var best = null;
-      var bestScore = -Infinity;
-      for (var i = 0; i < nodes.length && i < 8; i++) {
-        var node = nodes[i];
-        if (!node || isOursElement(node) || !isShownEl(node)) {
-          continue;
-        }
-        var root = playerRootOf(node) || node.parentNode || null;
-        var video = null;
-        try {
-          video = root && root.querySelector ? root.querySelector('video') : null;
-        } catch (ignored) {
-          video = null;
-        }
-        var score = 0;
-        if (video) {
-          score += 4;
-          if (!video.paused && !video.ended) {
-            score += 2;
-          }
-        }
-        var area = rectArea(root);
-        if (area > 0) {
-          score += 1;
-        }
-        score += Math.min(area, 1e7) / 1e8;
-        if (score > bestScore) {
-          bestScore = score;
-          best = { host: node, root: root };
-        }
-      }
-      if (best) {
-        return best;
-      }
-    }
-    return null;
-  }
+  // Player controls: the manual «Фон» button is gone, background playback is
+  // started automatically when the page is hidden (maybeAutoBackground).
 
   function rectBox(node) {
     try {
@@ -3200,308 +3290,14 @@
     return null;
   }
 
-  function hasVideoIn(node) {
-    if (!node) {
-      return false;
-    }
-    try {
-      return !!(node.querySelector && node.querySelector('video'));
-    } catch (ignoredVideo) {
-      return false;
-    }
-  }
-
-  function pickFallbackRoot() {
-    var video = fallbackVideo();
-    var root = playerRootOf(video);
-    if (!root) {
-      root = qs('ytm-player, .html5-video-player, #movie_player, #player, ytd-player, ' +
-        'ytm-watch-player, .player-container, #player-container-id');
-    }
-    if (!root && video && video.parentNode &&
-        video.parentNode !== document.body && video.parentNode !== document.documentElement) {
-      root = video.parentNode;
-    }
-    // Never anchor to a zero-height wrapper (e.g. `.html5-video-container`):
-    // climb to an ancestor that actually covers the video.
-    var guard = 0;
-    while (root && guard < 5) {
-      var box = rectBox(root);
-      if (!box || box.height >= 20) {
-        break;
-      }
-      root = root.parentNode;
-      if (root === document.body || root === document.documentElement) {
-        root = null;
-        break;
-      }
-      guard++;
-    }
-    if (root && !isShownEl(root)) {
-      return null;
-    }
-    return root;
-  }
-
-  // m.youtube.com (mobile web player, 2025+ markup): the player lives in a
-  // fixed `#player-container-id` box that covers the video exactly, and the
-  // native controls live in `#player-control-overlay.new-controls` with
-  // `.player-controls-bottom-right` (fullscreen) and `.player-controls-bottom-left`
-  // (time). The overlay content is hidden with `visibility:hidden` together with
-  // the `.ytp-*` chrome, which is removed from the DOM while autohidden.
-  function mobileOverlayHost() {
-    var nodes = qsa('#player-container-id');
-    for (var i = 0; i < nodes.length && i < 4; i++) {
-      var node = nodes[i];
-      if (!node || isOursElement(node) || !isShownEl(node) || !hasVideoIn(node)) {
-        continue;
-      }
-      var box = rectBox(node);
-      if (box && (box.width < 80 || box.height < 45)) {
-        continue;
-      }
-      return node;
-    }
-    return null;
-  }
-
-  // Docks «Фон» inside the player container right next to the fullscreen
-  // button (same row, vertically centred) so it lines up with the native
-  // bottom controls when they are shown and stays visible in the lower-right
-  // corner of the video when they are autohidden. Works in fullscreen too
-  // because YouTube makes `#player-container-id` itself the fullscreen element.
-  function positionOverlayButton(container) {
-    var bg = state.ui && state.ui.bgBtn;
-    if (!bg || !container) {
-      return;
-    }
-    var right = 80;
-    var bottom = 33;
-    var box = rectBox(container);
-    if (box && box.width > 0) {
-      if (box.width < 220 || box.height < 120) {
-        right = 8;
-        bottom = 8;
-      } else {
-        var br = null;
-        try {
-          br = container.querySelector('.player-controls-bottom-right');
-        } catch (ignoredBr) {
-          br = null;
-        }
-        var brBox = rectBox(br);
-        if (brBox && brBox.width >= 24 && brBox.height >= 24) {
-          var h = state.wide ? 44 : 38;
-          right = Math.round(box.right - brBox.left + 8);
-          bottom = Math.round(box.bottom - brBox.bottom + Math.max(0, (brBox.height - h) / 2));
-        }
-      }
-      if (right < 4) {
-        right = 4;
-      }
-      if (bottom < 4) {
-        bottom = 4;
-      }
-    }
-    bg.style.setProperty('position', 'absolute', 'important');
-    bg.style.setProperty('right', right + 'px', 'important');
-    bg.style.setProperty('bottom', bottom + 'px', 'important');
-    bg.style.setProperty('left', 'auto', 'important');
-    bg.style.setProperty('top', 'auto', 'important');
-    bg.style.setProperty('z-index', '25', 'important');
-    bg.style.setProperty('margin', '0', 'important');
-  }
-
-  function fallbackControlsVisible(root) {
-    if (!root) {
-      return true;
-    }
-    try {
-      if (root.classList) {
-        var names = ['ytp-autohide', 'ytp-hide-controls', 'ytp-autohide-active'];
-        for (var i = 0; i < names.length; i++) {
-          if (root.classList.contains(names[i])) {
-            return false;
-          }
-        }
-      }
-    } catch (ignoredAutohide) {
-      // classList is best-effort.
-    }
-    var bottom = qs('.ytp-chrome-bottom, .ytp-chrome-controls, .ytm-player-controls', root);
-    if (bottom) {
-      var style = styleOf(bottom);
-      if (style && style.opacity !== '' && style.opacity !== undefined &&
-          parseFloat(style.opacity) === 0) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  function restoreFallbackPosition() {
-    var root = state.ui && state.ui.fallbackRoot;
-    if (root && root.__ytuPosPatched !== undefined) {
-      if (root.__ytuPosPatched) {
-        root.style.setProperty('position', root.__ytuPosPatched, 'important');
-      } else {
-        root.style.removeProperty('position');
-      }
-      root.__ytuPosPatched = undefined;
-    }
-    if (state.ui) {
-      state.ui.fallbackRoot = null;
-    }
-  }
-
-  function applyBgModeStyles(mode) {
-    var bg = state.ui && state.ui.bgBtn;
-    if (!bg) {
-      return;
-    }
-    if (mode === 'fallback') {
-      bg.style.setProperty('position', 'absolute', 'important');
-      bg.style.setProperty('right', '8px', 'important');
-      bg.style.setProperty('bottom', '46px', 'important');
-      bg.style.setProperty('left', 'auto', 'important');
-      bg.style.setProperty('top', 'auto', 'important');
-      bg.style.setProperty('z-index', '20', 'important');
-      bg.style.setProperty('margin', '0', 'important');
-    } else if (mode === 'overlay') {
-      // positionOverlayButton() sets the final right/bottom/z-index.
-      var host = state.ui && state.ui.bgHost;
-      if (host) {
-        positionOverlayButton(host);
-      } else {
-        bg.style.setProperty('position', 'absolute', 'important');
-        bg.style.setProperty('right', '80px', 'important');
-        bg.style.setProperty('bottom', '33px', 'important');
-        bg.style.setProperty('z-index', '25', 'important');
-        bg.style.setProperty('margin', '0', 'important');
-      }
-    } else {
-      bg.style.setProperty('position', 'relative', 'important');
-      bg.style.setProperty('right', 'auto', 'important');
-      bg.style.setProperty('bottom', 'auto', 'important');
-      bg.style.setProperty('left', 'auto', 'important');
-      bg.style.setProperty('top', 'auto', 'important');
-      bg.style.setProperty('z-index', 'auto', 'important');
-      bg.style.setProperty('margin', '0 2px', 'important');
-    }
-    updateBgButton();
-  }
-
-  function ensurePlayerButton() {
-    var bg = state.ui && state.ui.bgBtn;
-    if (!bg) {
-      return;
-    }
-    var ctx = state.ctx || getContext();
-    if (!ctx.videoId) {
-      if (bg.parentNode) {
-        bg.parentNode.removeChild(bg);
-      }
-      restoreFallbackPosition();
-      state.ui.bgHost = null;
-      state.ui.bgMode = '';
-      return;
-    }
-    // Fast path: the button already lives in native controls whose player is
-    // still on screen with a <video>. Avoids re-picking and moving the button
-    // while YouTube only toggles visibility of its own control bar.
-    if (state.ui.bgMode === 'native' && bg.parentNode) {
-      var currentRoot = playerRootOf(bg.parentNode);
-      if (hasVideoIn(currentRoot) && isAttachedEl(bg.parentNode) && isShownEl(currentRoot)) {
-        state.ui.bgHost = bg.parentNode;
-        bg.style.setProperty('display', 'inline-flex', 'important');
-        return;
-      }
-    }
-    // Fast path for the mobile overlay container: keep the node where it is
-    // and only refresh its coordinates (rotation / fullscreen resize).
-    if (state.ui.bgMode === 'overlay' && bg.parentNode && isAttachedEl(bg.parentNode) &&
-        isShownEl(bg.parentNode) && hasVideoIn(bg.parentNode)) {
-      state.ui.bgHost = bg.parentNode;
-      bg.style.setProperty('display', 'inline-flex', 'important');
-      positionOverlayButton(bg.parentNode);
-      return;
-    }
-    var picked = pickControlsContainer();
-    var mode = 'native';
-    var host = null;
-    var root = null;
-    if (picked) {
-      host = picked.host;
-      root = picked.root;
-    } else {
-      host = mobileOverlayHost();
-      if (host) {
-        mode = 'overlay';
-        root = host;
-      } else {
-        root = pickFallbackRoot();
-        if (root) {
-          host = root;
-          mode = 'fallback';
-        }
-      }
-    }
-    if (!host) {
-      if (bg.parentNode) {
-        bg.parentNode.removeChild(bg);
-      }
-      restoreFallbackPosition();
-      state.ui.bgHost = null;
-      state.ui.bgMode = '';
-      return;
-    }
-    if (mode === 'fallback') {
-      if (root && root.__ytuPosPatched === undefined) {
-        var style = styleOf(root);
-        var position = style ? style.position : '';
-        if (!position || position === 'static') {
-          root.__ytuPosPatched = root.style.getPropertyValue('position') || '';
-          root.style.setProperty('position', 'relative', 'important');
-        }
-      }
-      state.ui.fallbackRoot = root;
-    } else {
-      restoreFallbackPosition();
-    }
-    var modeChanged = state.ui.bgMode !== mode;
-    state.ui.bgHost = host;
-    state.ui.bgMode = mode;
-    if (bg.parentNode !== host) {
-      host.appendChild(bg);
-    }
-    if (mode === 'fallback') {
-      var visible = fallbackControlsVisible(root);
-      bg.style.setProperty('display', visible ? 'inline-flex' : 'none', 'important');
-    } else {
-      bg.style.setProperty('display', 'inline-flex', 'important');
-    }
-    if (mode === 'overlay') {
-      // Coordinates are refreshed on every pass (cheap), the visual restyle
-      // only when the mode actually changed.
-      if (modeChanged) {
-        applyBgModeStyles(mode);
-      } else {
-        positionOverlayButton(host);
-      }
-    } else if (modeChanged) {
-      applyBgModeStyles(mode);
-    }
-  }
-
   function cleanupEmbedded() {
     var ui = state.ui;
     if (!ui) {
       return;
     }
-    restoreFallbackPosition();
     restoreHiddenNav();
     cleanupThumbCards();
-    var nodes = [ui.gear, ui.navDeferred, ui.navDownloads, ui.bgBtn];
+    var nodes = [ui.gear, ui.navDeferred, ui.navDownloads];
     for (var i = 0; i < nodes.length; i++) {
       var node = nodes[i];
       if (node && node.parentNode) {
@@ -3535,7 +3331,6 @@
     }
     ensureGearButton();
     ensureNavButtons();
-    ensurePlayerButton();
     if (state.cardsDirty) {
       state.cardsDirty = false;
       safe(scanThumbCards);
@@ -3576,15 +3371,6 @@
     if (state.ui.gearIcon) {
       setIconSize(state.ui.gearIcon, wide ? 24 : 22);
     }
-    if (state.ui.bgBtn) {
-      state.ui.bgBtn.style.setProperty('height', wide ? '44px' : '38px', 'important');
-      state.ui.bgBtn.style.setProperty('min-height', wide ? '44px' : '38px', 'important');
-      state.ui.bgBtn.style.setProperty('min-width', '44px', 'important');
-      state.ui.bgBtn.style.setProperty('font-size', wide ? '14px' : '12px', 'important');
-      if (state.ui.bgIcon) {
-        setIconSize(state.ui.bgIcon, wide ? 20 : 18);
-      }
-    }
     if (state.ui.navDeferred) {
       state.ui.navDeferred.style.setProperty('height', '56px', 'important');
       state.ui.navDeferred.style.setProperty('min-height', '56px', 'important');
@@ -3616,6 +3402,10 @@
       state.ui.checkUpdate.style.setProperty('height', wide ? '44px' : '36px', 'important');
       state.ui.checkUpdate.style.setProperty('min-height', wide ? '44px' : '36px', 'important');
     }
+    if (state.ui.autoDownload) {
+      state.ui.autoDownload.style.setProperty('height', wide ? '48px' : '44px', 'important');
+      state.ui.autoDownload.style.setProperty('min-height', '44px', 'important');
+    }
     var ctxButtons = [state.ui.ctxDefer, state.ui.ctxDownload];
     for (i = 0; i < ctxButtons.length; i++) {
       button = ctxButtons[i];
@@ -3630,9 +3420,6 @@
     for (i = 0; i < thumbs.length; i++) {
       applyThumbButtonSizes(thumbs[i], wide);
     }
-    if (state.ui.bgMode === 'overlay' && state.ui.bgHost) {
-      positionOverlayButton(state.ui.bgHost);
-    }
   }
 
   function applyLayout() {
@@ -3640,7 +3427,6 @@
     state.compact = isCompact();
     state.wide = isWide();
     applyWideControls(state.wide);
-    updateBgButton();
   }
 
   // ---------------------------------------------------------------------
@@ -3676,12 +3462,8 @@
     state.ui.root = root;
 
     state.ui.gear = buildGearButton();
-    state.ui.bgBtn = buildBgButton();
     state.ui.navDeferred = buildNavButton('deferred');
     state.ui.navDownloads = buildNavButton('downloads');
-    state.ui.bgMode = '';
-    state.ui.bgHost = null;
-    state.ui.fallbackRoot = null;
     state.ui.hiddenNav = [];
 
     applyLayout();
@@ -3848,68 +3630,10 @@
     return !!(state.ctx && state.ctx.videoId === videoId);
   }
 
-  function updateBgButton() {
-    if (!state.ui || !state.ui.bgBtn) {
-      return;
-    }
-    var player = state.player;
-    var pending = state.bgPending && sameAsCurrent(state.bgVideoId);
-    var active = !!(player && player.playing && player.videoId && sameAsCurrent(player.videoId));
-    var bg = state.ui.bgBtn;
-    var icon = state.ui.bgIcon;
-    var label = state.ui.bgText;
-    var mode = state.ui.bgMode;
-    var fallback = mode === 'fallback';
-    var overlay = mode === 'overlay';
-    var pill = fallback || overlay;
-    var baseBg = overlay ? 'rgba(0,0,0,0.62)' : fallback ? 'rgba(0,0,0,0.55)' : 'transparent';
-    var pendingBg = pill ? 'rgba(62,166,255,0.88)' : 'rgba(62,166,255,0.34)';
-    var activeBg = pill ? 'rgba(220,0,0,0.82)' : 'rgba(255,0,0,0.30)';
-
-    bg.style.setProperty(
-      'background',
-      pending ? pendingBg : active ? activeBg : baseBg,
-      'important'
-    );
-    bg.style.setProperty(
-      'border',
-      pill ? (overlay ? '1px solid rgba(255,255,255,0.22)' : '1px solid rgba(255,255,255,0.2)') : '0',
-      'important'
-    );
-    bg.style.setProperty('border-radius', pill ? '18px' : '8px', 'important');
-    bg.style.setProperty('color', '#ffffff', 'important');
-    if (overlay) {
-      bg.style.setProperty('padding', state.wide ? '0 14px 0 11px' : '0 12px 0 9px', 'important');
-      bg.style.setProperty('gap', state.wide ? '5px' : '4px', 'important');
-      bg.style.setProperty('box-shadow', '0 1px 4px rgba(0,0,0,0.35)', 'important');
-    } else {
-      bg.style.removeProperty('padding');
-      bg.style.removeProperty('gap');
-      bg.style.removeProperty('box-shadow');
-    }
-    bg.title = pending ? 'Готовим поток…' : active ? 'Играет в фоне' : 'Играть в фоне';
-    bg.setAttribute('aria-label', bg.title);
-    if (pending) {
-      bg.setAttribute('aria-busy', 'true');
-    } else {
-      bg.removeAttribute('aria-busy');
-    }
-
-    if (label) {
-      label.textContent = pending ? '…' : 'Фон';
-      label.style.setProperty('font-size', pending ? '15px' : (state.wide ? '14px' : '12px'), 'important');
-      label.style.setProperty('display', 'inline', 'important');
-    }
-    if (icon) {
-      icon.style.setProperty('display', pending ? 'none' : 'block', 'important');
-    }
-  }
-
   function updatePlayerUi() {
     if (!state.ui) {
       return;
     }
-    updateBgButton();
     if (!state.ui.playerRow) {
       return;
     }
@@ -4043,21 +3767,18 @@
       return;
     }
     state.dlCheckedAt = now;
+    var dlStatus = queryDownloadState(ctx.videoId);
+    if (dlStatus) {
+      if (dlStatus.state === 'none') {
+        // Запись ещё не появилась в репозитории — ждём следующий опрос.
+        return;
+      }
+      applyDownloadStatus(ctx.videoId, dlStatus);
+      return;
+    }
     var downloaded = queryFlag('isDownloaded', ctx.videoId);
     if (downloaded === true) {
-      state.downloadedCurrent = true;
-      state.flagsVideoId = ctx.videoId;
-      state.dlActive = false;
-      state.dlProgress = 100;
-      state.dlError = '';
-      var doneFlags = state.cardFlags[ctx.videoId] || (state.cardFlags[ctx.videoId] = {});
-      doneFlags.downloaded = true;
-      doneFlags.dlActive = false;
-      doneFlags.dlProgress = 100;
-      doneFlags.dlError = '';
-      delete state.cardDownloadActive[ctx.videoId];
-      updateThumbVisualsFor(ctx.videoId);
-      applyCapsuleFlags();
+      applyDownloadStatus(ctx.videoId, { state: 'done', progress: 100, error: '' });
     }
   }
 
@@ -4093,6 +3814,15 @@
       }
     }
     state.cardQueried[videoId] = 1;
+    var dlStatus = queryDownloadState(videoId);
+    if (dlStatus && dlStatus.state !== 'none') {
+      if (dlStatus.state === 'running' || dlStatus.state === 'queued') {
+        if (!state.cardDownloadActive[videoId]) {
+          state.cardDownloadActive[videoId] = { startedAt: nowMs(), lastCheck: nowMs() };
+        }
+      }
+      applyDownloadStatus(videoId, dlStatus);
+    }
     updateThumbVisualsFor(videoId);
     if (state.ctx && state.ctx.videoId === videoId) {
       applyCapsuleFlags();
@@ -4125,7 +3855,6 @@
       }
       state.bgPending = false;
       state.bgVideoId = '';
-      updateBgButton();
       showToast('Фон: не удалось запустить', true, 5000);
       logWarn('inject:background: таймаут');
     }, delay || BG_TIMEOUT);
@@ -4138,7 +3867,6 @@
     state.bgPending = false;
     state.bgVideoId = '';
     clearBgTimer();
-    updateBgButton();
     if (ok) {
       showToast('Играет в фоне', false, 2400);
     } else {
@@ -4235,14 +3963,12 @@
     state.bgPending = true;
     state.bgVideoId = ctx.videoId;
     armBgTimer(BG_TIMEOUT);
-    updateBgButton();
 
     var result = invoke('background', payload);
     if (!result.ok) {
       state.bgPending = false;
       state.bgVideoId = '';
       clearBgTimer();
-      updateBgButton();
       // The page is hidden here, so a toast would not be seen: log only.
       logWarn('inject:auto-bg: ' + clip(result.error || 'bridge error', 120));
       return false;
@@ -4254,44 +3980,8 @@
     return true;
   }
 
-  function requestBackground() {
-    var payload = currentPayload();
-    if (!payload) {
-      showToast('Не удалось определить видео', true);
-      logWarn('inject:background: videoId не определён');
-      return;
-    }
-    // Double tap protection: the same video is being resolved already.
-    if (state.bgPending && state.bgVideoId === payload.videoId) {
-      return;
-    }
-    state.bgPending = true;
-    state.bgVideoId = payload.videoId;
-    armBgTimer(BG_TIMEOUT);
-    updateBgButton();
-
-    var result = invoke('background', payload);
-    if (!result.ok) {
-      var detail = result.error ? clip(result.error, 80) : '';
-      state.bgPending = false;
-      state.bgVideoId = '';
-      clearBgTimer();
-      updateBgButton();
-      showToast(detail ? 'Фон: ' + detail : 'Фон: не удалось', true, 5000);
-      return;
-    }
-    // The bridge only accepted the command; "ready" arrives with a player event.
-    showToast('Готовим поток…', false, 3000);
-  }
-
-  // Video actions triggered from the embedded player button («Фон») and from
-  // the sheet's context block («Отложить» / «Скачать»).
+  // Video actions from the sheet's context block («Отложить» / «Скачать»).
   function handleVideoAction(action) {
-    if (action === 'background') {
-      requestBackground();
-      return;
-    }
-
     var payload = currentPayload();
     if (!payload) {
       return;
@@ -4322,34 +4012,55 @@
       state.flagsVideoId = payload.videoId;
       var okFlags = state.cardFlags[payload.videoId] || (state.cardFlags[payload.videoId] = {});
       okFlags.deferred = true;
-      updateThumbVisualsFor(payload.videoId);
-      applyCapsuleFlags();
-      showToast('Добавлено в отложенные');
+      if (result.res && result.res.autoDownload === true) {
+        applyDownloadResult(payload.videoId, { state: 'queued' });
+        showToast('Отложено, скачивание начато');
+      } else {
+        if (result.res && result.res.downloadState === 'done') {
+          applyDownloadResult(payload.videoId, { state: 'done', progress: 100 });
+        } else if (result.res && result.res.downloadState === 'active') {
+          applyDownloadResult(payload.videoId, { state: 'running' });
+        } else {
+          updateThumbVisualsFor(payload.videoId);
+          applyCapsuleFlags();
+        }
+        showToast('Добавлено в отложенные');
+      }
       return;
     }
 
     if (action === 'download') {
-      runAction('download', payload, 'Скачивание начато', function () {
-        state.dlVideoId = payload.videoId;
-        state.dlActive = true;
-        state.dlProgress = null;
-        state.dlError = '';
-        state.dlStartedAt = nowMs();
-        state.dlCheckedAt = 0;
-        state.downloadedCurrent = false;
-        if (state.ctx && state.ctx.videoId === payload.videoId) {
-          state.flagsVideoId = payload.videoId;
+      if (state.downloadedCurrent === true) {
+        showToast('Уже скачано');
+        return;
+      }
+      if (state.dlActive && state.dlVideoId === payload.videoId) {
+        showToast('Скачивание уже идёт');
+        return;
+      }
+      var dlResult = invoke('download', payload);
+      if (!dlResult.ok) {
+        var knownDownloaded = queryFlag('isDownloaded', payload.videoId);
+        if (knownDownloaded === true) {
+          state.downloadedCurrent = true;
+          setCardFlag(payload.videoId, 'downloaded', true);
+          applyCapsuleFlags();
+          showToast('Уже скачано');
+        } else {
+          showActionError(dlResult);
         }
-        var dlFlags = state.cardFlags[payload.videoId] || (state.cardFlags[payload.videoId] = {});
-        dlFlags.downloaded = false;
-        dlFlags.dlActive = true;
-        dlFlags.dlProgress = null;
-        dlFlags.dlError = '';
-        dlFlags.dlStartedAt = state.dlStartedAt;
-        state.cardDownloadActive[payload.videoId] = { startedAt: state.dlStartedAt, lastCheck: state.dlStartedAt };
-        updateThumbVisualsFor(payload.videoId);
-        applyCapsuleFlags();
-      });
+        return;
+      }
+      var dlResState = dlResult.res && typeof dlResult.res === 'object' &&
+        typeof dlResult.res.state === 'string' ? dlResult.res.state.toLowerCase() : 'queued';
+      applyDownloadResult(payload.videoId, dlResult.res);
+      if (dlResState === 'done') {
+        showToast('Уже скачано');
+      } else if (dlResState === 'active') {
+        showToast('Скачивание уже идёт');
+      } else {
+        showToast('Скачивание начато');
+      }
     }
   }
 
@@ -4366,6 +4077,7 @@
       refreshCurrentFlags(ctx.videoId);
     }
     refreshStatus();
+    refreshAutoDownloadSetting();
     refreshPlayerState();
     updatePlayerUi();
     applyCapsuleFlags();
@@ -4499,7 +4211,6 @@
       state.ui.toast.style.setProperty('display', 'none', 'important');
     }
     applyCapsuleFlags();
-    updateBgButton();
     ensureEmbedded();
   }
 

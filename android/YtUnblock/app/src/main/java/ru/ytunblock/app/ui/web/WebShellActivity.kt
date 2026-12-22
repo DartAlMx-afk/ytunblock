@@ -1296,8 +1296,8 @@ class WebShellActivity :
      * затем нативный плеер с этой позиции.
      *
      * @param startPositionMs позиция из payload JS (DOM-позиция важнее; 0 — неизвестна).
-     * @param auto true — страница сама уходит в фон (экран погас / Home),
-     *        false — ручная кнопка «Фон».
+     * @param auto true — страница сама уходит в фон (экран погас / Home / onStop);
+     *        false оставлен для совместимости со старыми вызовами.
      * @return true — команда принята; итог придёт из JS-колбэка.
      */
     override fun onBackgroundRequest(
@@ -1308,7 +1308,7 @@ class WebShellActivity :
         auto: Boolean,
     ): Boolean {
         if (videoId.isBlank() || isFinishing || isDestroyed) return false
-        // Авто-запрос поверх уже работающего нативного плеера (ручной «Фон» или
+        // Авто-запрос поверх уже работающего нативного плеера (например,
         // повторный onStop) ничего не переключает: страница уже на паузе/mute.
         if (auto && WebPlayback.isNativeActive()) {
             TunnelLog.add("web", "фон(авто): нативный плеер уже активен — пропуск")
@@ -1338,7 +1338,7 @@ class WebShellActivity :
                 var position = data.optLong("positionMs", 0L).coerceAtLeast(0L)
                 // DOM не отдал позицию — берём присланную страницей из payload.
                 if (position <= 0L && startPositionMs > 0L) position = startPositionMs
-                // Ручной «Фон» перехватывает управление у авто-режима.
+                // Флаг нужен только для совместимости: из страницы приходит auto=true.
                 if (!auto) autoBackground = false
                 if (!WebPlayback.play(this, videoId, title, channel, position)) {
                     TunnelLog.add("web", "фон: плеер не принял команду (auto=$auto)")
@@ -1363,8 +1363,8 @@ class WebShellActivity :
 
     /**
      * Возврат в приложение при активном нативном фоне — неважно, авто это
-     * (экран погас / уход) или ручная кнопка «Фон». Страница в этот момент
-     * стоит на паузе и замьючена, звук идёт из нативного плеера: просим
+     * (экран погас / уход) или локальное воспроизведение из библиотеки.
+     * Страница в этот момент стоит на паузе и замьючена, звук идёт из нативного плеера: просим
      * страницу продолжить видео с его позиции. JS вернул true — нативный
      * плеер останавливаем; false — он играет дальше (двойного звука нет).
      * Если нативный плеер не активен (на старте — Idle), ничего не делаем.

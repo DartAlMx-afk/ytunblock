@@ -20,9 +20,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -383,6 +386,65 @@ private fun Modifier.dashedBorder(color: Color, radius: Dp, stroke: Dp = 1.dp): 
     }
 
 // --------------------------------------------------------------- отложенные
+
+/**
+ * Компактный переключатель автозагрузки новых отложенных видео (аналог
+ * настройки ПК, по умолчанию включён). Лежит над списком «Отложенных».
+ */
+@Composable
+internal fun AutoDownloadDeferredRow(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(12.dp)
+    Row(
+        modifier = modifier
+            .padding(start = 16.dp, end = 16.dp, bottom = 10.dp)
+            .fillMaxWidth()
+            .height(52.dp)
+            .clip(shape)
+            .background(YtUi.Card)
+            .border(1.dp, YtUi.Line, shape)
+            // Вся строка — один переключатель (accessibility): нажатие в любом
+            // месте меняет состояние ровно один раз; Switch — только индикатор.
+            .toggleable(
+                value = checked,
+                role = Role.Switch,
+                onValueChange = onCheckedChange,
+            )
+            .padding(start = 12.dp, end = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = "Автозагрузка отложенных",
+                color = YtUi.Text,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+            Text(
+                text = "Новые видео из «Отложенных» скачиваются сразу",
+                color = YtUi.Dim,
+                fontSize = 10.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = null,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = YtUi.Bg,
+                checkedTrackColor = YtUi.GreenDot,
+                uncheckedThumbColor = YtUi.Dim,
+                uncheckedTrackColor = YtUi.Chip,
+                uncheckedBorderColor = YtUi.Line,
+            ),
+        )
+    }
+}
 
 @Composable
 internal fun DeferredList(

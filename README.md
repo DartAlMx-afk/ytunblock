@@ -17,6 +17,23 @@ IP-адреса YouTube проверяются TCP + TLS и закрепляют
 `goodbyedpi` не останавливаются: в этом случае показывается конфликт и предложение
 закрыть процесс вручную.
 
+## Что нового в Android 1.2.3
+
+Windows-версия остаётся **1.2.2**; обновление 1.2.3 (versionCode 7) выпущено для
+**Android / Android TV** (подробности — [docs/RELEASE_1.2.3.md](docs/RELEASE_1.2.3.md)):
+
+- устойчивость длительного воспроизведения и локального прокси: ограниченный пул
+  потоков/соединений (96 слотов), idle-reaper для простаивающих туннелей,
+  keepAlive и логи слотов; для медиапотока read/write-таймауты 30 с без общего
+  `callTimeout` (на эмуляторе видео играет 90+ с; причина жалобы на реальном
+  телефоне отдельно не подтверждена — см. `docs/RELEASE_1.2.3.md`);
+- автозагрузка «Отложенных» как на ПК: добавление видео в отложенные сразу ставит
+  его на скачивание (качество из настроек, по умолчанию 720p; настройка
+  «Автозагрузка отложенных», по умолчанию включена, без дублей);
+- автоматический фон без кнопки: ручная кнопка «Фон» убрана из плеера, в шторке
+  осталась только статусная плитка `Фон`; фоновое воспроизведение запускается
+  само при выключении экрана/Home и возвращается в видео при возврате в приложение.
+
 ## Что уже работает
 
 - окно с WebView2, статусная полоса, экран ошибки, экран подбора;
@@ -400,7 +417,7 @@ scripts/publish-github.ps1       публикация репозитория и 
 tools/screenshot.ps1             снимок окна для проверки интерфейса
 tools/yt-dlp.exe                 загрузчик видео (в git не входит; входит в MSI, для сборки положите сюда)
 tools/ffmpeg.exe                 склейка видео и звука (в git не входит; входит в MSI, для сборки положите сюда)
-android/                         Android-версия 1.2.2 (web-оболочка), см. android/README.md
+android/                         Android-версия 1.2.3 (web-оболочка), см. android/README.md
 ```
 
 ## Логи
@@ -418,8 +435,9 @@ android/                         Android-версия 1.2.2 (web-оболочк�
 - [docs/ROADMAP.md](docs/ROADMAP.md) — порядок работ по блокам и проверки.
 - [docs/IDEAS.md](docs/IDEAS.md) — бэклог.
 - [docs/research/android-m1.md](docs/research/android-m1.md) — исследование Android-версии.
+- [docs/RELEASE_1.2.3.md](docs/RELEASE_1.2.3.md) — описание релиза Android 1.2.3 и контрольные суммы ассетов.
 - [docs/RELEASE_1.2.2.md](docs/RELEASE_1.2.2.md) — описание релиза 1.2.2 и контрольные суммы ассетов.
-- [android/README.md](android/README.md) — Android-версия 1.2.2 (web-оболочка), сборка и установка.
+- [android/README.md](android/README.md) — Android-версия 1.2.3 (web-оболочка), сборка и установка.
 
 ## Публикация и релизы (GitHub)
 
@@ -427,11 +445,11 @@ android/                         Android-версия 1.2.2 (web-оболочк�
 Готовые сборки и бинарные зависимости распространяются через GitHub Releases и
 в git не входят:
 
-| Ассет релиза | Размер | Откуда берётся |
-|---|---:|---|
-| `YtUnblock-Setup.msi` | 456,1 МБ (478 203 637 байт) | `installer\build.ps1` → `installer\dist\YtUnblock-Setup.msi` |
-| `YtUnblock-android-1.2.2-web.apk` | 68,75 МБ (72 091 889 байт) | `android\YtUnblock\gradlew.bat :app:assembleWebRelease` → `android\dist\` |
-| `SHA256SUMS.txt` | — | генерируется `scripts\publish-github.ps1` |
+| Ассет релиза | Размер | SHA-256 | Откуда берётся |
+|---|---:|---|---|
+| `YtUnblock-Setup.msi` (Windows 1.2.2) | 456,1 МБ (478 203 637 байт) | `1D2F4B0737C010E47811F28CCA701D8307764E56CCC68BF11434CE95B64C7E19` | `installer\build.ps1` → `installer\dist\YtUnblock-Setup.msi` |
+| `YtUnblock-android-1.2.3-web.apk` (Android 1.2.3, versionCode 7) | `72 098 013 байт (68,8 МиБ)` | `F3BFAC28547A66BE346827CCD8D3F2322CBF43E7EE701AF8ED7122D66D6269DE` | `android\YtUnblock\gradlew.bat :app:assembleWebRelease` → `android\dist\` |
+| `SHA256SUMS.txt` | — | — | генерируется `scripts\publish-github.ps1` |
 
 Публикация (после входа в GitHub CLI командой `gh auth login`):
 
@@ -441,9 +459,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish-github.ps1
 ```
 
 Скрипт создаёт репозиторий (если remote `origin` ещё не настроен), отправляет
-ветку `main`, создаёт GitHub Release с тегом `v1.2.2`, загружает MSI, APK и
-`SHA256SUMS.txt` и печатает ссылку на релиз. Описание релиза —
-`docs/RELEASE_1.2.2.md`. Параметры: `-RepoName`, `-Visibility`, `-Tag`.
+ветку `main`, создаёт GitHub Release (тег `v1.2.2` для Windows 1.2.2; для релиза
+Android 1.2.3 тимлид обновляет тег и состав ассетов в `scripts\publish-github.ps1`),
+загружает MSI, APK и `SHA256SUMS.txt` и печатает ссылку на релиз. Описание
+релиза Android 1.2.3 — `docs/RELEASE_1.2.3.md` (Windows 1.2.2 —
+`docs/RELEASE_1.2.2.md`). Параметры: `-RepoName`, `-Visibility`, `-Tag`.
 
 Для сборки установщика вне репозитория (в git не входят): `tools\yt-dlp.exe`,
 `tools\ffmpeg.exe`, `installer\prereq\MicrosoftEdgeWebView2RuntimeInstallerX64.exe`

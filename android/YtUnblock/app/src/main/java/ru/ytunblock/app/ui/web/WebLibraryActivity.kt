@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.AlertDialog
@@ -44,6 +45,7 @@ import ru.ytunblock.app.data.DownloadStatus
 import ru.ytunblock.app.download.DownloadService
 import ru.ytunblock.app.ui.theme.YtTheme
 import ru.ytunblock.app.util.YouTubeUrl
+import ru.ytunblock.app.web.WebPrefs
 import java.io.File
 
 /** Фоновые удаления файлов библиотеки: не блокируют main и переживают закрытие экрана. */
@@ -144,6 +146,9 @@ private fun WebLibraryScreen(
     var playerOpen by remember { mutableStateOf(false) }
     var localStarted by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
+    var autoDownloadDeferred by remember {
+        mutableStateOf(WebPrefs.autoDownloadDeferred(context.applicationContext))
+    }
 
     fun closePlayer() {
         if (localStarted) {
@@ -194,6 +199,11 @@ private fun WebLibraryScreen(
 
     fun retry(item: DownloadItem) {
         val appContext = context.applicationContext
+        val existing = app.downloads.findBlocking(item.videoId)
+        if (existing != null && existing.id != item.id) {
+            Toast.makeText(context, "Скачивание уже идёт", Toast.LENGTH_SHORT).show()
+            return
+        }
         app.initEngine()
         if (item.status == DownloadStatus.CANCELED || item.status == DownloadStatus.ERROR) {
             val path = item.filePath
@@ -290,23 +300,52 @@ private fun WebLibraryScreen(
                         modifier = Modifier.fillMaxSize(),
                     )
 
-                    else -> DeferredList(
-                        items = deferred,
-                        onWatch = { onOpenInYouTube(it.id) },
-                        onDownload = { item ->
-                            app.initEngine()
-                            DownloadService.enqueue(
-                                context.applicationContext,
-                                item.url,
-                                item.title,
-                                settings.quality,
-                            )
-                            Toast.makeText(context, "Скачивание начато", Toast.LENGTH_SHORT).show()
-                            tab = WebLibraryActivity.TAB_DOWNLOADS
-                        },
-                        onDelete = { app.deferred.remove(it.id) },
-                        modifier = Modifier.fillMaxSize(),
-                    )
+                    else -> Column(Modifier.fillMaxSize()) {
+                        AutoDownloadDeferredRow(
+                            checked = autoDownloadDeferred,
+                            onCheckedChange = { enabled ->
+                                autoDownloadDeferred = enabled
+                                WebPrefs.setAutoDownloadDeferred(
+                                    context.applicationContext,
+                                    enabled,
+                                )
+                            },
+                        )
+                        DeferredList(
+                            items = deferred,
+                            onWatch = { onOpenInYouTube(it.id) },
+                            onDownload = { item ->
+                                val existing = app.downloads.findBlocking(item.id)
+                                if (existing != null) {
+                                    val message = if (existing.status == DownloadStatus.DONE) {
+                                        "Уже скачано"
+                                    } else {
+                                        "Скачивание уже идёт"
+                                    }
+                                    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                                } else {
+                                    app.initEngine()
+                                    runCatching {
+                                        DownloadService.enqueue(
+                                            context.applicationContext,
+                                            item.url,
+                                            item.title,
+                                            settings.quality,
+                                        )
+                                    }.onSuccess {
+                                        Toast.makeText(context, "Скачивание начато", Toast.LENGTH_SHORT).show()
+                                    }.onFailure {
+                                        Toast.makeText(context, "Не удалось начать скачивание", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                                tab = WebLibraryActivity.TAB_DOWNLOADS
+                            },
+                            onDelete = { app.deferred.remove(it.id) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                        )
+                    }
                 }
             }
         }
